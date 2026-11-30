@@ -21,7 +21,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, RRF_RT_REG_BINARY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegGetValueW,
 };
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DEVICE_NOTIFY_WINDOW_HANDLE, FindWindowW, GUI_INMOVESIZE, GUITHREADINFO, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetGUIThreadInfo, GetSystemMetrics, GetWindowRect, IsWindowVisible, IsZoomed, SM_SWAPBUTTON,
     MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW, PostMessageW, RegisterWindowMessageW,
-    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLOSE, WTS_CONSOLE_CONNECT,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETMENUSHOWDELAY, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW, WM_CLOSE, WTS_CONSOLE_CONNECT,
     WTS_CONSOLE_DISCONNECT, WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
@@ -391,6 +391,14 @@ pub fn animations_enabled() -> bool {
     read.is_err() || on != 0
 }
 
+/// How long the pointer rests on a menu's entry before its submenu opens (Windows' own setting,
+/// 400 ms unless changed): a folder's list opens a folder's list beside it after the same.
+pub fn menu_show_delay() -> u32 {
+    let mut ms: u32 = 400;
+    let read = unsafe { SystemParametersInfoW(SPI_GETMENUSHOWDELAY, 0, Some(&mut ms as *mut u32 as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    if read.is_err() { 400 } else { ms.min(2000) }
+}
+
 /// The message Explorer broadcasts when the taskbar is (re)created, e.g. after Explorer restarts.
 pub fn taskbar_created_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
@@ -658,6 +666,15 @@ pub fn mouse_buttons_down() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
         .iter()
         .any(|key| unsafe { (GetAsyncKeyState(key.0 as i32) as u16 & 0x8000) != 0 })
+}
+
+/// The whole of the screen a point is on, or the nearest screen's (None if Windows says nothing).
+pub fn screen_at(x: i32, y: i32) -> Option<RECT> {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)
+    }
 }
 
 /// The primary monitor's full rectangle (not the work area: the dock overlays) and its DPI.

@@ -84,7 +84,7 @@ BEGIN
   PUSHBUTTON      "Change...", 1119, 255, 110, 72, 14
   PUSHBUTTON      "Default icon", 1120, 255, 127, 72, 14
   LTEXT           "When clicked", -1, 150, 159, 56, 10
-  COMBOBOX        1123, 208, 157, 162, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  COMBOBOX        1123, 208, 157, 162, 80, CBS_DROPDOWNLIST | WS_TABSTOP
   LTEXT           "", 1121, 150, 176, 220, 40
 END
 
@@ -115,7 +115,7 @@ BEGIN
   PUSHBUTTON      "Change...", 1119, 112, 116, 72, 14
   PUSHBUTTON      "Default icon", 1120, 112, 133, 72, 14
   LTEXT           "When clicked", -1, 7, 162, 56, 10
-  COMBOBOX        1123, 65, 160, 164, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  COMBOBOX        1123, 65, 160, 164, 80, CBS_DROPDOWNLIST | WS_TABSTOP
   LTEXT           "", 1121, 7, 178, 222, 10, SS_PATHELLIPSIS
   LTEXT           "Changes show on the dock as you make them.", 1002, 7, 192, 222, 18
   PUSHBUTTON      "Revert", 1003, 126, 212, 50, 14
@@ -163,7 +163,7 @@ BEGIN
   LTEXT           "Sizes are saved when you let go of the slider. The icon you point at is always fully solid.", -1, 0, 236, 365, 10
 END
 
-// Behaviour: timings, double click, Lock icons, Start with Windows, under headings.
+// Behaviour: timings, double click, Lock icons, Start with Windows and the tray icon, under headings.
 104 DIALOGEX 0, 0, 370, 246
 STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
 FONT 9, "Segoe UI", 400, 0, 1
@@ -189,7 +189,8 @@ BEGIN
   AUTOCHECKBOX    "Open items with a double click", 1414, 96, 145, 200, 12
   AUTOCHECKBOX    "Lock icons", 1411, 96, 160, 200, 12
   LTEXT           "No moving, removing or adding icons by dragging. Hold Ctrl to move one anyway.", -1, 108, 173, 257, 20
-  AUTOCHECKBOX    "Start with Windows", 1412, 96, 194, 200, 12
+  AUTOCHECKBOX    "Start with Windows", 1412, 96, 194, 128, 12
+  AUTOCHECKBOX    "Icon in the system tray", 1415, 228, 194, 137, 12
   LTEXT           "When you're not using it", 1098, 0, 213, 300, 11
   LTEXT           "The dock", -1, 0, 230, 92, 10
   COMBOBOX        1413, 96, 228, 160, 60, CBS_DROPDOWNLIST | WS_TABSTOP

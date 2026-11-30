@@ -63,6 +63,8 @@ Desktop Dock installs for your user account only, in `%LOCALAPPDATA%\Programs\De
   - Click a subfolder to go inside it, and the arrow at the top left to go back. The button at the top right opens the folder you're looking at in File Explorer.
   - It's 4 across, and past 5 rows it scrolls: use the mouse wheel, or drag the thin bar on the right. Dock settings > Screen > Folders that show what's inside sets how many across and how many rows.
   - *Show what's inside, without scrolling* shows as many as fit, with a last tile that opens the rest in File Explorer.
+  - *Show what's inside as a list* shows it as a list, like a menu: a row each, with a small icon. Rest the pointer on a subfolder, or click it, and its own list opens beside it.
+  - The button beside the one for File Explorer switches a folder between a list and icons, and it stays that way.
 
   The folder is read each time you click it, so it's always up to date, and nothing is kept about its files. Each file shows its type's icon, not a preview (programs and shortcuts on this PC show their own). Files kept only online, in OneDrive for example, aren't downloaded to show them. What's in the folder is changed in File Explorer, not on the dock. Dock settings > Items has the same choice.
 
@@ -72,6 +74,7 @@ Desktop Dock installs for your user account only, in `%LOCALAPPDATA%\Programs\De
 - **More icons than fit:** they shrink until the dock fits the screen. To keep their size instead, choose Dock settings > Screen > When the icons don't fit > *Keep their size, scroll with arrows*: the arrows at the dock's ends, or the mouse wheel, move along, and holding a dragged icon on an arrow scrolls so you can drop it anywhere.
 - **Move it to another edge:** Dock settings > Screen > Screen edge: Top, Bottom, Left or Right. On an edge the taskbar shares, the dock sits just inside the taskbar and comes out when you push the pointer on into the screen's edge: resting there is for the taskbar's buttons, so it leaves the dock where it is.
 - **Keyboard shortcut:** set one in Dock settings > Screen (for example Ctrl+Shift+D) to show the dock. Press it again, or Esc, to hide it.
+- **Tray icon:** click the dock's icon in the system tray to show the dock, and click it again to hide it. Right-click it for Lock icons, Hide automatically, Dock settings and Exit. Windows puts a new program's icon under the taskbar's ^ at first: drag it onto the taskbar to keep it in sight. Dock settings > Behaviour > *Icon in the system tray* turns it off.
 - **Change an icon:** right-click > Change icon… and pick your own image, one of the program's icons, or a Windows icon.
 - **Everything else:** right-click > Dock settings…
 

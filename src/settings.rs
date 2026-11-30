@@ -126,6 +126,7 @@ const IDC_LOCKED: i32 = 1411;
 const IDC_STARTUP: i32 = 1412;
 const IDC_RESTING: i32 = 1413;
 const IDC_DOUBLE_CLICK: i32 = 1414;
+const IDC_TRAY_ICON: i32 = 1415;
 const IDC_REMOVED_LIST: i32 = 1501;
 const IDC_PUT_BACK: i32 = 1502;
 const IDC_FORGET: i32 = 1503;
@@ -612,6 +613,7 @@ fn view_word(choice: usize) -> &'static str {
     match choice {
         1 => "grid",
         2 => "grid-fit",
+        3 => "list",
         _ => "",
     }
 }
@@ -621,6 +623,7 @@ fn view_choice(view: View) -> usize {
         View::Folder => 0,
         View::Grid => 1,
         View::GridFit => 2,
+        View::List => 3,
     }
 }
 
@@ -733,7 +736,7 @@ fn fixed_texts(window: HWND, pages: &[HWND], page: HWND) {
     combo(IDC_HOVER_GLOW, &[tr!("None"), tr!("Windows accent colour"), tr!("Each icon's own colour")]);
     combo(IDC_RUN, &[tr!("Normal window"), tr!("Minimised"), tr!("Maximised")]);
     // In `view_word`'s order.
-    combo(IDC_VIEW, &[tr!("Open the folder"), tr!("Show what's inside"), tr!("Show what's inside, without scrolling")]);
+    combo(IDC_VIEW, &[tr!("Open the folder"), tr!("Show what's inside"), tr!("Show what's inside, without scrolling"), tr!("Show what's inside as a list")]);
     // A folder's grid: how many across and how many rows (2 to 8).
     let numbers: Vec<String> = (config::FOLDER_GRID.0..=config::FOLDER_GRID.1).map(|n| n.to_string()).collect();
     let sizes: Vec<&str> = numbers.iter().map(String::as_str).collect();
@@ -1709,6 +1712,7 @@ impl Settings {
         self.set_check(IDC_LOCKED, self.dock.locked);
         self.set_check(IDC_DOUBLE_CLICK, self.dock.double_click);
         self.set_check(IDC_STARTUP, crate::startup::starts_with_windows());
+        self.set_check(IDC_TRAY_ICON, self.dock.tray_icon);
         let pick = |id: i32, choice: usize| {
             if let Some(combo) = self.control(id) {
                 unsafe {
@@ -2282,6 +2286,11 @@ impl Settings {
                 let on = self.checked(IDC_DOUBLE_CLICK);
                 let not_saved = |e: String| tr!("Open items with a double click wasn't saved. {error}", error = e);
                 self.change(tr!("Open items with a double click: saved."), not_saved, None, false, |doc| edit::set_dock(doc, "double_click", on));
+            }
+            (IDC_TRAY_ICON, BN_CLICKED) => {
+                let on = self.checked(IDC_TRAY_ICON);
+                let not_saved = |e: String| tr!("Icon in the system tray wasn't saved. {error}", error = e);
+                self.change(tr!("Icon in the system tray: saved."), not_saved, None, false, |doc| edit::set_dock(doc, "tray_icon", on));
             }
             (IDC_STARTUP, BN_CLICKED) => {
                 // Not in dock.toml: the sign-in task in Task Scheduler (so Revert doesn't undo it).

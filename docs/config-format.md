@@ -38,6 +38,7 @@ language = "auto"          # the language it speaks: "auto" (Windows' display la
 auto_hide = true           # false: the dock stays out when you're not using it (right-click > Hide automatically)
 stay_out = "behind-windows" # how it stays out: "behind-windows" (windows cover it; rest the pointer at the edge, or push it there where the taskbar is, to bring it over them), "always-behind" (windows cover it, full-screen programs too, and only the keyboard shortcut brings it over them) or "on-top"
 check_updates = false      # true: ask GitHub once a day whether there's a newer version (Dock settings > About)
+tray_icon = true           # false: no icon in the system tray (Dock settings > Behaviour); with it, a click brings the dock out and a right-click shows its menu
 
 [[item]]
 name = "Chrome"
@@ -93,7 +94,7 @@ kind = "recycle-bin"       # uses Windows' own empty/full icons
 | `icon` | Image file (PNG/ICO/JPG) or `file,-id` / `file,index` icon inside a file | target's own icon |
 | `run` | Window state on launch | `normal` |
 | `admin` | Run as administrator (Windows asks for permission) | `false` |
-| `view` | For a folder, what a click does: `folder` opens it in File Explorer; `grid` shows what's inside in a pop-up (subfolders open inside it; `folder_columns` across, and past `folder_rows` rows it scrolls); `grid-fit` shows as many as fit without scrolling, the last tile opening the rest in File Explorer. The folder is read at each click and never watched. Any other value, or `view` on something that isn't a folder, opens it as usual | `folder` |
+| `view` | For a folder, what a click does: `folder` opens it in File Explorer; `grid` shows what's inside in a pop-up (subfolders open inside it; `folder_columns` across, and past `folder_rows` rows it scrolls); `grid-fit` shows as many as fit without scrolling, the last tile opening the rest in File Explorer; `list` shows it as a list, like a menu (a row each with a small icon; resting on a subfolder, or clicking it, opens its own list beside; past 12 rows a list scrolls). The folder is read at each click and never watched. Any other value, or `view` on something that isn't a folder, opens it as usual | `folder` |
 | `items` | Child items, for `kind = "group"` only (one level deep) | — |
 
 **Paths:** `%VARS%` like `%USERPROFILE%` are expanded. Relative paths resolve against the dock folder (e.g. `shortcuts\Word.lnk`).

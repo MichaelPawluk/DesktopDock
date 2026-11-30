@@ -34,6 +34,7 @@ mod startup;
 mod store;
 mod system;
 mod target;
+mod tray;
 mod update;
 mod watchdog;
 

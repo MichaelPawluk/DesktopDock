@@ -58,6 +58,9 @@ pub struct DockSettings {
     /// Ask GitHub once a day whether there's a newer version, and say so once if there is
     /// (Dock settings > About). Off unless ticked: the dock goes online only for this.
     pub check_updates: bool,
+    /// The dock's icon in the system tray (Dock settings > Behaviour): a click brings the dock
+    /// out, a right-click shows its menu. On unless turned off.
+    pub tray_icon: bool,
     /// The dock slides out of sight when you're not using it (the default; RocketDock's
     /// AutoHide). Off: it stays out, in the way `stay_out` says (right-click > Hide automatically).
     pub auto_hide: bool,
@@ -167,6 +170,7 @@ impl Default for DockSettings {
             monitor: "main".into(),
             hotkey: String::new(),
             check_updates: false,
+            tray_icon: true,
             auto_hide: true,
             stay_out: StayOut::BehindWindows,
             edge: Edge::Top,
@@ -303,6 +307,9 @@ pub enum View {
     /// The same without scrolling: as many as fit (`folder_columns` x `folder_rows`), the last
     /// tile opening the folder in File Explorer for the rest.
     GridFit,
+    /// What's inside as a list, like a menu: a row each, small icons, and a subfolder's list
+    /// opening beside it when pointed at.
+    List,
 }
 
 impl View {
@@ -333,6 +340,7 @@ impl ItemConfig {
             "grid" => View::Grid,
             // ("grid-30": its name in builds before the grid's size could be chosen.)
             "grid-fit" | "grid-30" => View::GridFit,
+            "list" => View::List,
             _ => View::Folder,
         }
     }
@@ -397,6 +405,7 @@ struct RawDock {
     monitor: Option<String>,
     hotkey: Option<String>,
     check_updates: Option<bool>,
+    tray_icon: Option<bool>,
     auto_hide: Option<bool>,
     stay_out: Option<String>,
     edge: Option<String>,
@@ -412,7 +421,7 @@ const ROOT_KEYS: &[&str] = &["version", "dock", "item"];
 pub(crate) const DOCK_KEYS: &[&str] = &[
     "icon_size", "zoom_size", "zoom_ms", "spacing", "popup_delay_ms", "hide_delay_ms",
     "slide_in_ms", "slide_out_ms", "show_labels", "always_show_labels", "label_size", "background_opacity", "icon_opacity",
-    "launch_effect", "locked", "double_click", "look", "style", "hover_glow", "monitor", "hotkey", "check_updates", "auto_hide", "stay_out",
+    "launch_effect", "locked", "double_click", "look", "style", "hover_glow", "monitor", "hotkey", "check_updates", "tray_icon", "auto_hide", "stay_out",
     "edge", "overflow", "folder_columns", "folder_rows", "language", "hover_scale",
 ];
 pub(crate) const ITEM_KEYS: &[&str] = &[
@@ -521,6 +530,7 @@ pub fn parse(text: &str) -> Result<Parsed, String> {
             _ => String::new(),
         },
         check_updates: r.check_updates.unwrap_or(d.check_updates),
+        tray_icon: r.tray_icon.unwrap_or(d.tray_icon),
         auto_hide: r.auto_hide.unwrap_or(d.auto_hide),
         stay_out: choice("stay_out", r.stay_out.as_deref(), StayOut::NAMES, d.stay_out, &mut warnings),
         edge: choice("edge", r.edge.as_deref(), Edge::NAMES, d.edge, &mut warnings),
@@ -703,9 +713,11 @@ target = 'C:\Discord\Update.exe'
         assert_eq!(item(" Grid-Fit ").view(), View::GridFit);
         assert_eq!(item("grid-30").view(), View::GridFit, "as the hand-check builds wrote it");
         assert_eq!(item("folder").view(), View::Folder);
-        assert_eq!(item("list").view(), View::Folder, "a view from a newer version just opens the folder");
+        assert_eq!(item(" List ").view(), View::List);
+        assert_eq!(item("tiles").view(), View::Folder, "a view from a newer version just opens the folder");
         assert_eq!(ItemConfig { kind: Kind::Group, ..item("grid") }.view(), View::Folder, "only a plain item shows a folder");
-        assert!(!View::Folder.shows_inside() && View::Grid.shows_inside() && View::GridFit.shows_inside());
+        assert_eq!(ItemConfig { kind: Kind::Group, ..item("list") }.view(), View::Folder);
+        assert!(!View::Folder.shows_inside() && View::Grid.shows_inside() && View::GridFit.shows_inside() && View::List.shows_inside());
         // The grid's size: 4 across and 5 rows unless chosen, always 2 to 8.
         let dock = |toml: &str| parse(&format!("version = 1\n[dock]\n{toml}\n")).unwrap().config.dock;
         assert_eq!((dock("").folder_columns, dock("").folder_rows), (4, 5));
@@ -755,6 +767,13 @@ target = 'C:\Discord\Update.exe'
         let odd = ok("version = 1\n[dock]\noverflow = \"wrap\"");
         assert_eq!(odd.config.dock.overflow, Overflow::Shrink, "a word it doesn't know: the default");
         assert!(odd.warnings.iter().any(|w| w.contains("overflow")), "{:?}", odd.warnings);
+    }
+
+    #[test]
+    fn the_tray_icon_is_there_unless_turned_off() {
+        assert!(ok("").config.dock.tray_icon, "a new dock has it");
+        assert!(!ok("version = 1\n[dock]\ntray_icon = false").config.dock.tray_icon);
+        assert!(ok("version = 1\n[dock]\ntray_icon = true").config.dock.tray_icon);
     }
 
     #[test]

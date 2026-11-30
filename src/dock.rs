@@ -9,6 +9,7 @@ use crate::skin::{self, Rgba, Skin};
 use crate::update;
 use crate::heal;
 use crate::hotkey;
+use crate::tray;
 use crate::home::Home;
 use crate::icons::{self, IconLoader, IconSource, IconWorker, Job, Part};
 use crate::layout::{self, DragZone, Layout};
@@ -51,7 +52,7 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, HOT_KEY_MODIFIERS, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
+    GetCapture, GetDoubleClickTime, HOT_KEY_MODIFIERS, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEMOUSE,
@@ -64,7 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, PostMessageW, ENDSESSION_LOGOFF, WM_ENDSESSION,
     PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
     SWP_NOSIZE, SWP_SHOWWINDOW, SetCoalescableTimer, SetCursorPos, SetLayeredWindowAttributes, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
+    SetMenuDefaultItem, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
     TranslateMessage, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_CAPTURECHANGED, WM_HOTKEY, WM_INPUT, WM_MOUSEACTIVATE, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
     MF_GRAYED, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -102,6 +103,13 @@ const TIMER_LONE_CLICK: usize = 12;
 /// A folder showing what's inside that hasn't answered by then says it isn't answering (the
 /// answer still shows if it comes).
 const TIMER_FOLDER_SLOW: usize = 13;
+/// The tray icon wasn't taken (Explorer busy just after signing in): asked again this often, a
+/// few times, besides whenever Explorer says it has started.
+const TIMER_TRAY_RETRY: usize = 14;
+/// The pointer resting on a row of a folder's list (`list_point`) for Windows' menu delay.
+const TIMER_LIST_POINT: usize = 15;
+const TRAY_RETRY_MS: u32 = 2000;
+const TRAY_TRIES: u32 = 15;
 const FOLDER_SLOW_MS: u32 = 1500;
 /// A folder's pop-up gliding to where the wheel or its scroll bar sends it: each frame, this
 /// share of the way left per second (as 1 - e^(-rate x seconds)): a row in about a fifth of a
@@ -196,6 +204,8 @@ const MENU_NEW_GROUP: usize = 20;
 const MENU_UNGROUP: usize = 21;
 const MENU_OPEN_LOCATION: usize = 22;
 const MENU_AUTO_HIDE: usize = 23;
+/// The tray icon's menu: bring the dock out (never sends it back, unlike a click).
+const MENU_SHOW_DOCK: usize = 24;
 /// Move to group ▸: one entry per group on the dock.
 const MENU_TO_GROUP: usize = 200;
 /// Add ▸ Windows item ▸ (one entry per places::all() entry, from here).
@@ -260,6 +270,8 @@ const WM_APP_UPDATES_CHECKED: u32 = WM_APP + 14;
 const WM_APP_DESKTOP_NEWS: u32 = WM_APP + 15;
 /// A folder showing what's inside has been read (see `folder::read_in_background`).
 const WM_APP_FOLDER: u32 = WM_APP + 16;
+/// The tray icon was clicked or right-clicked (see tray.rs).
+const WM_APP_TRAY: u32 = WM_APP + 17;
 /// After that news, how long the dock looks quickly for the desktop being lifted over it. News
 /// that keeps coming (no quiet second between) gets that many looks in a row, then a rest.
 const DESKTOP_WATCH_FOR: Duration = Duration::from_millis(600);
@@ -317,8 +329,11 @@ enum Action {
     ConfirmReplace(usize, String, ItemConfig),
     /// Right-click on an item in an open group's pop-up: where, the group, the item.
     ChildMenu(POINT, usize, usize),
-    /// Right-click on something in a folder's pop-up: where, the folder's item, which one.
-    FolderMenu(POINT, usize, usize),
+    /// Right-click on something in a folder's pop-up: where, the folder's item, which list (0: its
+    /// own; 1 and on: those beside it), which one.
+    FolderMenu(POINT, usize, usize, usize),
+    /// Right-click on the tray icon: where.
+    TrayMenu(POINT),
     /// Test only: a message loop of its own for this many seconds (WM_APP_TEST_MODAL).
     TestModal(u64),
 }
@@ -593,6 +608,11 @@ pub struct Dock {
     away_input_tick: u32,
     /// The keyboard shortcut registered now (see `apply_hotkey`).
     hotkey: Option<hotkey::Hotkey>,
+    /// The tray icon, while it's there (see `apply_tray`); how many more times to ask Windows
+    /// for it when it isn't taken; when it was last clicked (a double click acts once).
+    tray: Option<tray::Tray>,
+    tray_tries: u32,
+    tray_selected: Option<Instant>,
     /// A fingerprint of the dock.toml text last read (see WM_APP_RELOAD_NOW).
     loaded_text: Option<u64>,
     /// Reads of dock.toml tried again in a row, since when it couldn't be read, and whether
@@ -661,6 +681,19 @@ pub struct Dock {
     folder_running: HashMap<PathBuf, u64>,
     /// The read a pop-up is waiting for.
     folder_waiting: Option<FolderWait>,
+    /// The read a list beside another is waiting for.
+    beside_waiting: Option<BesideWait>,
+    /// A row of a folder's list the pointer has come to rest on (the list's level, the row):
+    /// after Windows' menu delay a folder there opens its list beside, anything else closes the
+    /// lists beyond.
+    list_point: Option<(usize, usize)>,
+    /// Where the pointer was when it last came onto a row: Windows also sends the pop-up a
+    /// move when its window changes under a still pointer (a list scrolled or closed), and that
+    /// starts no rest.
+    list_point_from: Option<POINT>,
+    /// Where the pointer was when the pop-up's switch reopened a folder the other way: a list is
+    /// narrower than icons, so the pointer may be off it now. It stays open until the pointer moves.
+    popup_kept_at: Option<POINT>,
     /// The left button went down on an item in a group's pop-up (group, item, where on the
     /// screen); a drag starts once it moves. The pop-up holds the mouse meanwhile.
     child_press: Option<(usize, usize, POINT)>,
@@ -669,6 +702,8 @@ pub struct Dock {
     /// A pop-up's names (cut short with "…") and its title.
     popup_format: Option<IDWriteTextFormat>,
     popup_title_format: Option<IDWriteTextFormat>,
+    /// A folder shown as a list: its rows' names, on one line from the left, cut short with "…".
+    popup_row_format: Option<IDWriteTextFormat>,
     /// Items inside groups whose program is missing: (group, item).
     missing_children: HashSet<(usize, usize)>,
     /// Off while a test opens and closes a group thousands of times (the log would fill up).
@@ -710,6 +745,8 @@ fn changed_item(before: &[ItemKey], after: &[ItemKey]) -> Option<usize> {
 enum Pressed {
     Item(usize),
     Child(usize, usize),
+    /// An item in a folder's list opened beside another (that list's level, the item).
+    Beside(usize, usize),
 }
 
 /// An open group: which, where its pop-up is, and what the pointer is doing on it.
@@ -757,6 +794,50 @@ struct FolderView {
     icons_left: usize,
     /// The items showing the same icon, by the first of them (whose icon was asked for).
     shared: HashMap<usize, Vec<usize>>,
+    /// Shown as a list: the lists opened beside it, one for a folder in it, one for a folder in
+    /// that, and so on (level 1, 2, ...; the folder's own list is level 0).
+    beside: Vec<Beside>,
+    /// Which way they went: rightwards, or leftwards where there was no room.
+    rightwards: bool,
+}
+
+/// A folder's list opened beside another, like a menu's submenu: for one of the folders in the
+/// list before it, pointed at or clicked. It has its own place on the screen, its own items and
+/// icons, and scrolls on its own; all the lists share the pop-up's window, which spans them.
+struct Beside {
+    /// The row it belongs to in the list before it, and its folder.
+    from_row: usize,
+    name: String,
+    dir: PathBuf,
+    /// The read that filled it (its icons carry this).
+    listing: u64,
+    children: Vec<Child>,
+    /// Which of them are folders (pointed at, they open their own list beside this one).
+    dirs: Vec<bool>,
+    /// Shown instead of items: why there are none.
+    note: Option<Vec<u16>>,
+    shared: HashMap<usize, Vec<usize>>,
+    layout: popup::Layout,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    button: Option<popup::Button>,
+    pressed_button: Option<popup::Button>,
+    aim: Option<f32>,
+    wheel_rest: i32,
+    bar_hot: bool,
+    bar_drag: Option<f32>,
+    glyphs: Vec<(popup::Button, ID2D1PathGeometry)>,
+}
+
+/// A folder being read for a list beside another: the list it's beside (its level), the row.
+#[derive(Clone)]
+struct BesideWait {
+    level: usize,
+    row: usize,
+    name: String,
+    dir: PathBuf,
+    id: u64,
+    since: Instant,
 }
 
 /// A folder being read for its pop-up.
@@ -1010,6 +1091,9 @@ impl Dock {
             fullscreen_cache: None,
             away_input_tick: 0,
             hotkey: None,
+            tray: None,
+            tray_tries: 0,
+            tray_selected: None,
             loaded_text: None,
             read_retries: 0,
             unreadable_since: None,
@@ -1047,11 +1131,16 @@ impl Dock {
             folder_reads_made: 0,
             folder_running: HashMap::new(),
             folder_waiting: None,
+            beside_waiting: None,
+            list_point: None,
+            list_point_from: None,
+            popup_kept_at: None,
             child_press: None,
             popup_wrap_format: None,
             popup_window: None,
             popup_format: None,
             popup_title_format: None,
+            popup_row_format: None,
             missing_children: HashSet::new(),
             log_groups: true,
             popup_fading: None,
@@ -1178,6 +1267,10 @@ impl Dock {
             self.popup_format = make(DWRITE_FONT_WEIGHT_NORMAL, size, true, true); // two lines, then "…"
             self.popup_wrap_format = make(DWRITE_FONT_WEIGHT_NORMAL, size, true, false);
             self.popup_title_format = make(DWRITE_FONT_WEIGHT_SEMI_BOLD, size + 1.5 * g.scale, false, true);
+            self.popup_row_format = make(DWRITE_FONT_WEIGHT_NORMAL, size, false, true).inspect(|format| {
+                let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            });
             // Every icon's name under it: its lines (`layout::NAME_LINES`), broken between words,
             // then "…" (a single word too long for the slot is cut short, not broken). On the
             // bottom edge the names are over the panel: they keep to the panel's side.
@@ -1771,22 +1864,60 @@ impl Dock {
         let group = self.group.as_ref().map_or("null".to_string(), |open| {
             let l = &open.layout;
             let (gx, gy) = (l.x as f32, l.y as f32);
-            let cells: Vec<String> = open
-                .layout
-                .cells
+            // Each item's icon where it is unscrolled (a folder's scrolled out of sight are
+            // off its view), and whether it's a folder.
+            let cells = |layout: &popup::Layout, children: &[Child], dirs: &[bool]| -> String {
+                let (x, y) = (layout.x as f32, layout.y as f32);
+                layout
+                    .cells
+                    .iter()
+                    .zip(children)
+                    .enumerate()
+                    .map(|(k, (cell, child))| {
+                        let r = cell.icon;
+                        let dir = dirs.get(k).copied().unwrap_or(false);
+                        format!(r#"{{"label":{},"rect":{},"dir":{dir}}}"#, json_text(&edit::label_of(&child.cfg)), json_rect(x + r.left, y + r.top, x + r.right, y + r.bottom))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let view = |layout: &popup::Layout| {
+                let (x, y, v) = (layout.x as f32, layout.y as f32, layout.view);
+                json_rect(x + v.left, y + v.top, x + v.right, y + v.bottom)
+            };
+            let f = open.folder.as_ref();
+            let no_dirs = Vec::new();
+            // A folder's lists beside its own: each one's place, its rows, how far it's scrolled.
+            let beside: Vec<String> = f
+                .map(|f| &f.beside[..])
+                .unwrap_or_default()
                 .iter()
-                .zip(&self.items[open.index].children)
-                .map(|(cell, child)| {
-                    let r = cell.icon;
-                    format!(r#"{{"label":{},"rect":{}}}"#, json_text(&edit::label_of(&child.cfg)), json_rect(gx + r.left, gy + r.top, gx + r.right, gy + r.bottom))
+                .enumerate()
+                .map(|(i, b)| {
+                    let p = &b.layout;
+                    format!(
+                        r#"{{"level":{},"name":{},"from_row":{},"rect":{},"view":{},"scroll":{:.1},"hovered":{},"cells":[{}]}}"#,
+                        i + 1,
+                        json_text(&b.name),
+                        b.from_row,
+                        json_rect(p.x as f32 + p.panel.left, p.y as f32 + p.panel.top, p.x as f32 + p.panel.right, p.y as f32 + p.panel.bottom),
+                        view(p),
+                        p.scroll,
+                        json_index(b.hovered),
+                        cells(p, &b.children, &b.dirs),
+                    )
                 })
                 .collect();
             format!(
-                r#"{{"index":{},"rect":{},"hovered":{},"cells":[{}]}}"#,
+                r#"{{"index":{},"rect":{},"hovered":{},"list":{},"view":{},"scroll":{:.1},"cells":[{}],"beside":[{}]}}"#,
                 open.index,
                 json_rect(gx, gy, gx + l.width as f32, gy + l.height as f32),
                 json_index(open.hovered),
-                cells.join(","),
+                l.list,
+                view(l),
+                l.scroll,
+                cells(l, &self.items[open.index].children, f.map_or(&no_dirs, |f| &f.dirs)),
+                beside.join(","),
             )
         });
         // A drag under way: where letting go would put it (a gap among the other items, into a
@@ -1834,7 +1965,7 @@ impl Dock {
             concat!(
                 r#"{{"window":{{"rect":{},"visible":{},"reveal":{:.3},"reveal_target":{:.3}}},"#,
                 r#""mode":"{:?}","safe_mode":{},"locked":{},"bin_full":{},"menu_open":{},"dragging":{},"picking":{},"hovered":{},"hint":{},"#,
-                r#""hotkey":{},"hotkey_registered":{},"screen":{{"id":{},"number":{},"main":{},"dpi":{}}},"#,
+                r#""hotkey":{},"hotkey_registered":{},"tray":{},"screen":{{"id":{},"number":{},"main":{},"dpi":{}}},"#,
                 r#""settings":{{"icon_size":{},"zoom_size":{},"zoom_ms":{},"spacing":{},"popup_delay_ms":{},"hide_delay_ms":{},"slide_in_ms":{},"slide_out_ms":{},"show_labels":{},"always_show_labels":{},"label_size":{},"background_opacity":{},"icon_opacity":{},"launch_effect":"{:?}","look":"{:?}","style":"{:?}","hover_glow":"{:?}","monitor":{},"auto_hide":{},"stay_out":"{:?}","edge":"{:?}","double_click":{},"overflow":"{:?}"}},"resting":{},"lowered":{},"poll_ms":{},"reveal_point":{{"x":{},"y":{}}},"push":{{"shared":{},"listening":{},"pointer_pushes":{}}},"#,
                 r#""pixels":{{"scale":{},"icon":{},"zoom":{},"gap":{},"panel":{},"panel_top":{},"radius":{}}},"windows_dark":{},"#,
                 r#""undo":{},"strip":{},"drag":{},"group":{},"scroll":{},"items":[{}]}}"#,
@@ -1855,10 +1986,12 @@ impl Dock {
             match self.hint {
                 Some(Pressed::Item(index)) => format!(r#"{{"item":{index},"child":null,"text":{}}}"#, json_text(crate::text::t(DOUBLE_CLICK_HINT))),
                 Some(Pressed::Child(group, k)) => format!(r#"{{"item":{group},"child":{k},"text":{}}}"#, json_text(crate::text::t(DOUBLE_CLICK_HINT))),
+                Some(Pressed::Beside(level, k)) => format!(r#"{{"item":null,"beside":{level},"child":{k},"text":{}}}"#, json_text(crate::text::t(DOUBLE_CLICK_HINT))),
                 None => "null".to_string(),
             },
             json_text(&s.hotkey),
             self.hotkey.is_some(),
+            self.tray.is_some(),
             json_text(&self.screen.id),
             json_text(&self.screen.number),
             self.screen.main,
@@ -2016,6 +2149,7 @@ impl Dock {
         self.settings = config.dock;
         crate::text::use_setting(&self.settings.language); // (its menus and messages: from now on)
         self.apply_hotkey();
+        self.apply_tray();
         if self.settings.check_updates != checking_was {
             self.schedule_update_check(true);
         }
@@ -3049,6 +3183,15 @@ impl Dock {
         }
     }
 
+    /// How wide a list needs to be for its names: the widest of the longest few (measuring
+    /// every name of a folder of thousands would hold up its opening).
+    fn widest_row_name(&self, children: &[Child]) -> f32 {
+        let Some(format) = &self.popup_row_format else { return 0.0 };
+        let mut longest: Vec<&Child> = children.iter().collect();
+        longest.sort_by_key(|child| std::cmp::Reverse(child.label.len()));
+        longest.iter().take(24).map(|child| self.text_width_in(&child.label, format)).fold(0.0, f32::max)
+    }
+
     /// How tall text is when it wraps at `width`, in pixels.
     fn text_height_in(&self, text: &[u16], format: &IDWriteTextFormat, width: f32) -> f32 {
         unsafe {
@@ -3436,6 +3579,52 @@ impl Dock {
         }
     }
 
+    /// Puts the tray icon in, or takes it out, as the settings say. Not taken (Explorer not
+    /// there yet, or busy just after signing in): asked again a few times, and whenever
+    /// Explorer says it has started.
+    fn apply_tray(&mut self) {
+        let Some(hwnd) = self.hwnd else { return };
+        if !self.settings.tray_icon {
+            if self.tray.take().is_some() {
+                log_info!("tray icon taken out");
+            }
+            self.tray_tries = 0;
+            self.stop_timer(TIMER_TRAY_RETRY);
+            return;
+        }
+        if self.tray.is_some() {
+            return;
+        }
+        match tray::Tray::add(hwnd, WM_APP_TRAY) {
+            Some(icon) => {
+                self.tray = Some(icon);
+                self.tray_tries = 0;
+                self.stop_timer(TIMER_TRAY_RETRY);
+                log_info!("tray icon in");
+            }
+            None if self.tray_tries == 0 => {
+                log_info!("the tray didn't take the icon; asking again");
+                self.tray_tries = TRAY_TRIES;
+                self.start_timer(TIMER_TRAY_RETRY, TRAY_RETRY_MS);
+            }
+            None => {}
+        }
+    }
+
+    /// The tray icon was clicked (or chosen with the keyboard): as the keyboard shortcut, out
+    /// if it's hidden and back if it's out. A double click, or the second of the two messages
+    /// Windows can send for one press of Enter, does nothing more.
+    fn tray_select(&mut self) {
+        let now = Instant::now();
+        let twice = unsafe { Duration::from_millis(u64::from(GetDoubleClickTime())) };
+        if self.tray_selected.is_some_and(|last| now.duration_since(last) < twice) {
+            return;
+        }
+        self.tray_selected = Some(now);
+        log_info!("tray icon clicked");
+        self.summon(true);
+    }
+
     /// A fullscreen game, video or presentation in front on the dock's screen: the dock stays
     /// out of its way. The log says so when that changes, so a dock that "didn't come out" can
     /// be told from one that went wrong.
@@ -3461,10 +3650,11 @@ impl Dock {
         found.is_some()
     }
 
-    /// The keyboard shortcut: out if the dock is hidden (for a few seconds, or until the pointer
-    /// has been over it and left; Esc sends it back), back up if it's out. Not over a
-    /// fullscreen app or game.
-    fn summon(&mut self) {
+    /// The keyboard shortcut, or the tray icon: out if the dock is hidden (for a few seconds, or
+    /// until the pointer has been over it and left; Esc sends it back), back up if it's out
+    /// (unless `may_hide` is false: the tray menu's Show the dock). Not over a fullscreen app
+    /// or game.
+    fn summon(&mut self, may_hide: bool) {
         self.check_presence(); // the key press itself means someone's there
         if self.presence.away() || self.fullscreen_in_front() {
             return;
@@ -3482,7 +3672,9 @@ impl Dock {
             return;
         }
         if self.reveal_target >= 0.5 {
-            self.hide();
+            if may_hide {
+                self.hide();
+            }
             return;
         }
         // Windows keeps "Esc was pressed" until someone asks, and the dock doesn't while it's up
@@ -3592,7 +3784,11 @@ impl Dock {
         };
         // With nothing to show, room for saying why.
         let (max_columns, max_rows) = (self.settings.folder_columns as usize, self.settings.folder_rows as usize);
-        let look = folder.as_ref().map(|f| popup::FolderLook { back: f.trail.len() > 1, max_columns, max_rows, at_least, note: f.note.is_some() });
+        let list = folder.as_ref().is_some_and(|f| f.view == View::List);
+        let name_w = if list { self.widest_row_name(&item.children) } else { 0.0 };
+        // The switch between a list and icons: at the folder's top, when the dock can change.
+        let switch = folder.as_ref().is_some_and(|f| f.trail.len() == 1) && self.mode == Mode::Normal && !self.settings.locked;
+        let look = folder.as_ref().map(|f| popup::FolderLook { back: f.trail.len() > 1, max_columns, max_rows, at_least, note: f.note.is_some(), list, name_w, switch });
         let count = item.children.len();
         let Some(params) = self.popup_params(index, count, look) else { return };
         if self.log_groups {
@@ -3646,19 +3842,24 @@ impl Dock {
 
     /// Reads the last folder of `trail` in the background, for item `index`'s pop-up.
     fn read_folder(&mut self, index: usize, view: View, trail: Vec<(String, PathBuf)>) {
-        let (Some(hwnd), Some((_, dir))) = (self.hwnd, trail.last()) else { return };
-        let id = match self.folder_running.get(dir) {
-            Some(&running) => running, // still being read (a slow server): wait for that answer
-            None => {
-                self.folder_reads_made += 1;
-                let id = self.folder_reads_made;
-                self.folder_running.insert(dir.clone(), id);
-                folder::read_in_background(id, dir.clone(), self.folder_reads.clone(), hwnd, WM_APP_FOLDER);
-                id
-            }
-        };
+        let Some((_, dir)) = trail.last() else { return };
+        let Some(id) = self.start_read(&dir.clone()) else { return };
         self.folder_waiting = Some(FolderWait { index, view, trail, id, since: Instant::now() });
         self.start_timer(TIMER_FOLDER_SLOW, FOLDER_SLOW_MS);
+    }
+
+    /// Starts reading a folder in the background (its answer comes as WM_APP_FOLDER), unless
+    /// it's still being read (a slow server): then that read's answer is the one to wait for.
+    fn start_read(&mut self, dir: &Path) -> Option<u64> {
+        let hwnd = self.hwnd?;
+        if let Some(&running) = self.folder_running.get(dir) {
+            return Some(running);
+        }
+        self.folder_reads_made += 1;
+        let id = self.folder_reads_made;
+        self.folder_running.insert(dir.to_path_buf(), id);
+        folder::read_in_background(id, dir.to_path_buf(), self.folder_reads.clone(), hwnd, WM_APP_FOLDER);
+        Some(id)
     }
 
     /// A folder has been read: its pop-up shows what's inside, if it's still wanted.
@@ -3667,27 +3868,45 @@ impl Dock {
             self.folder_reads.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
         for (id, answer) in answers {
             self.folder_running.retain(|_, running| *running != id);
+            if self.beside_waiting.as_ref().is_some_and(|wait| wait.id == id) {
+                let Some(wait) = self.beside_waiting.take() else { continue };
+                if self.folder_waiting.is_none() {
+                    self.stop_timer(TIMER_FOLDER_SLOW);
+                }
+                if let (Err(failure), true) = (&answer, self.log_groups) {
+                    log_info!("folder {} couldn't be read: {failure:?}", wait.name);
+                }
+                let content = answer.map_err(|failure| failure_words(failure, &wait.name));
+                self.show_beside(wait, content);
+                continue;
+            }
             if !self.folder_waiting.as_ref().is_some_and(|wait| wait.id == id) {
                 continue; // closed meanwhile, or another folder clicked
             }
             let Some(wait) = self.folder_waiting.take() else { continue };
-            self.stop_timer(TIMER_FOLDER_SLOW);
+            if self.beside_waiting.is_none() {
+                self.stop_timer(TIMER_FOLDER_SLOW);
+            }
             let name = wait.trail.last().map(|(name, _)| name.clone()).unwrap_or_default();
             if let (Err(failure), true) = (&answer, self.log_groups) {
                 log_info!("folder {name} couldn't be read: {failure:?}");
             }
-            let content = answer.map_err(|failure| match failure {
-                folder::Failure::Gone => tr!("{folder} isn't there any more", folder = name).to_string(),
-                folder::Failure::Unreachable => tr!("{folder} can't be reached", folder = name).to_string(),
-                folder::Failure::Denied => tr!("Windows didn't allow opening {folder}", folder = name).to_string(),
-                folder::Failure::Other => tr!("{folder} couldn't be opened", folder = name).to_string(),
-            });
+            let content = answer.map_err(|failure| failure_words(failure, &name));
             self.show_folder(wait.index, wait.view, wait.trail, id, wait.since, content);
         }
     }
 
     /// A folder that hasn't answered yet: its pop-up says so, and fills in if the answer comes.
     fn folder_slow(&mut self) {
+        if self.folder_waiting.is_none() {
+            // A list beside another: it says so in its place, and fills in if the answer comes.
+            let Some(wait) = self.beside_waiting.clone() else { return };
+            log_info!("folder {} isn't answering", wait.name);
+            let words = tr!("{folder} isn't answering", folder = wait.name).to_string();
+            self.show_beside(wait.clone(), Err(words));
+            self.beside_waiting = Some(wait); // still waiting for it
+            return;
+        }
         let Some(wait) = &self.folder_waiting else { return };
         let (index, view, trail, id, since) = (wait.index, wait.view, wait.trail.clone(), wait.id, wait.since);
         let name = trail.last().map(|(name, _)| name.clone()).unwrap_or_default();
@@ -3715,34 +3934,15 @@ impl Dock {
         if capped {
             entries.truncate(fits - 1);
         }
-        let child = |name: String, target: String, sources: Vec<IconSource>| Child {
-            label: name.encode_utf16().collect(),
-            cfg: ItemConfig::new(name, target),
-            sources,
-            icon: None,
-            preview: None,
-        };
-        let mut children: Vec<Child> =
-            entries.iter().map(|e| child(e.name.clone(), e.path.to_string_lossy().into_owned(), folder::icon_sources(e, network))).collect();
-        let mut dirs: Vec<bool> = entries.iter().map(|e| e.is_dir).collect();
+        let (mut children, mut dirs) = folder_children(&entries, network);
         if capped {
             let shown = tr!("Show all {n} in File Explorer", n = all).to_string();
-            children.push(child(shown, dir.to_string_lossy().into_owned(), vec![IconSource::FileType(folder::FOLDER_TYPE.into())]));
+            children.push(child_of(shown, dir.to_string_lossy().into_owned(), vec![IconSource::FileType(folder::FOLDER_TYPE.into())]));
             dirs.push(false);
         }
         let note = note.or_else(|| children.is_empty().then(|| tr!("This folder is empty").to_string()));
-        // One icon asked for, and one picture kept, for all the items that show the same one (a
-        // folder of 140 PDFs needs one).
-        let mut first_with: HashMap<&[IconSource], usize> = HashMap::new();
-        let mut shared: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (k, c) in children.iter().enumerate() {
-            let first = *first_with.entry(c.sources.as_slice()).or_insert(k);
-            shared.entry(first).or_default().push(k);
-        }
-        let mut asks: Vec<(usize, Vec<IconSource>)> = shared.keys().map(|&k| (k, children[k].sources.clone())).collect();
-        asks.sort_by_key(|(k, _)| *k); // in order, so the first ones in sight come first
-        drop(first_with);
-        let size = self.layout.geo.icon as u32;
+        let (shared, asks) = icon_asks(&children);
+        let size = if view == View::List { (popup::LIST_ICON * self.layout.geo.scale).round() as u32 } else { self.layout.geo.icon as u32 };
         if let Some(worker) = self.folder_icon_worker() {
             for (k, sources) in asks.iter().cloned() {
                 worker.request(Job { generation: listing, item: index, size, part: Part::Child(k), sources, also: None });
@@ -3775,6 +3975,9 @@ impl Dock {
             since,
             icons_left,
             shared,
+            beside: Vec::new(),
+            // Away from the dock's edge: on the right edge, leftwards.
+            rightwards: self.settings.edge != Edge::Right,
         };
         self.show_popup(index, Some(folder));
         if let Some(open) = self.group.as_ref().filter(|open| open.folder.is_some() && self.log_groups) {
@@ -3805,7 +4008,19 @@ impl Dock {
         let mut changed = false;
         for result in done {
             let Part::Child(k) = result.part else { continue };
-            if result.generation != listing || result.item != index {
+            if result.item != index {
+                continue;
+            }
+            if result.generation != listing {
+                // For a list beside the folder's own, if it's still showing.
+                let bitmap = result.pixels.as_ref().and_then(|p| self.renderer.bitmap(p).ok());
+                let Some(b) = self.group.as_mut().and_then(|open| open.folder.as_mut()).and_then(|f| f.beside.iter_mut().find(|b| b.listing == result.generation)) else { continue };
+                for j in b.shared.get(&k).cloned().unwrap_or_else(|| vec![k]) {
+                    if let Some(child) = b.children.get_mut(j) {
+                        child.icon = bitmap.clone();
+                        changed = true;
+                    }
+                }
                 continue;
             }
             let bitmap = result.pixels.and_then(|p| self.renderer.bitmap(&p).ok());
@@ -3827,6 +4042,338 @@ impl Dock {
             }
         }
         if changed {
+            self.render_popup();
+        }
+    }
+
+    // ---- A folder shown as a list: the lists beside it ----------------------------------------
+
+    /// The pop-up's window on the screen: around the folder's own list and any beside it (x, y,
+    /// width, height).
+    fn popup_frame(&self) -> Option<(i32, i32, i32, i32)> {
+        let open = self.group.as_ref()?;
+        let l = &open.layout;
+        let (mut left, mut top, mut right, mut bottom) = (l.x, l.y, l.x + l.width, l.y + l.height);
+        for b in open.folder.iter().flat_map(|f| &f.beside) {
+            left = left.min(b.layout.x);
+            top = top.min(b.layout.y);
+            right = right.max(b.layout.x + b.layout.width);
+            bottom = bottom.max(b.layout.y + b.layout.height);
+        }
+        Some((left, top, right - left, bottom - top))
+    }
+
+    /// The list beside another at a point on the screen, by its level (1: the one beside the
+    /// folder's own list), if the point is on one. The last opened first: it's drawn on top.
+    fn beside_at(&self, x: i32, y: i32) -> Option<usize> {
+        let f = self.group.as_ref()?.folder.as_ref()?;
+        f.beside.iter().enumerate().rev().find(|(_, b)| b.layout.covers(x, y)).map(|(k, _)| k + 1)
+    }
+
+    /// A row of a folder's lists (level 0: its own): the name, what it opens, whether it's a
+    /// folder.
+    fn list_entry(&self, level: usize, row: usize) -> Option<(String, PathBuf, bool)> {
+        let open = self.group.as_ref()?;
+        let f = open.folder.as_ref()?;
+        let (children, dirs) = if level == 0 {
+            (&self.items.get(open.index)?.children, &f.dirs)
+        } else {
+            let b = f.beside.get(level - 1)?;
+            (&b.children, &b.dirs)
+        };
+        let child = children.get(row)?;
+        Some((child.cfg.name.clone(), PathBuf::from(&child.cfg.target), dirs.get(row).copied().unwrap_or(false)))
+    }
+
+    /// The pointer has come onto a row of a list. Once it has rested there for Windows' menu
+    /// delay, a folder there opens its list beside, and anything else closes the lists beyond
+    /// (crossing rows on the way to a list beside opens and closes nothing).
+    fn point_at_row(&mut self, level: usize, row: Option<usize>) {
+        // Where the pointer is now; the same as at the last move means it hasn't moved: the
+        // list moved under it (scrolled, or a list beside it closed), and that rests nowhere.
+        let pt = system::cursor_pos();
+        let still = pt.is_some_and(|pt| self.list_point_from.is_some_and(|from| from.x == pt.x && from.y == pt.y));
+        self.list_point_from = pt;
+        let Some(row) = row else { return };
+        if self.list_point == Some((level, row)) || still {
+            return;
+        }
+        self.list_point = Some((level, row));
+        self.start_timer(TIMER_LIST_POINT, system::menu_show_delay().max(1));
+    }
+
+    /// A list scrolled under the pointer: the row it was resting on has moved away, so nothing
+    /// opens or closes until the pointer moves again.
+    fn forget_list_point(&mut self) {
+        self.list_point = None;
+        self.stop_timer(TIMER_LIST_POINT);
+    }
+
+    fn list_point_rested(&mut self) {
+        self.stop_timer(TIMER_LIST_POINT);
+        let Some((level, row)) = self.list_point else { return };
+        match self.list_entry(level, row) {
+            Some((_, _, true)) => self.open_beside(level, row),
+            Some(_) => self.close_beside_from(level),
+            None => {}
+        }
+    }
+
+    /// Opens a folder of a list in its own list beside it, closing any beyond that list first.
+    /// It's read in the background and shows once it's read.
+    fn open_beside(&mut self, level: usize, row: usize) {
+        let Some((name, dir, true)) = self.list_entry(level, row) else { return };
+        let f = self.group.as_ref().and_then(|open| open.folder.as_ref());
+        if f.and_then(|f| f.beside.get(level)).is_some_and(|b| b.from_row == row) || self.beside_waiting.as_ref().is_some_and(|w| w.level == level && w.row == row) {
+            return; // open already, or on its way
+        }
+        self.close_beside_from(level);
+        let Some(id) = self.start_read(&dir) else { return };
+        self.beside_waiting = Some(BesideWait { level, row, name, dir, id, since: Instant::now() });
+        self.start_timer(TIMER_FOLDER_SLOW, FOLDER_SLOW_MS);
+    }
+
+    /// Closes the lists beyond the list at `level` (0: every list beside the folder's own), and
+    /// forgets any still being read for them.
+    fn close_beside_from(&mut self, level: usize) {
+        if self.beside_waiting.as_ref().is_some_and(|w| w.level >= level) {
+            self.beside_waiting = None;
+        }
+        let Some(f) = self.group.as_mut().and_then(|open| open.folder.as_mut()) else { return };
+        if f.beside.len() <= level {
+            return;
+        }
+        f.beside.truncate(level);
+        if self.log_groups {
+            log_info!("folder lists beside: {level}");
+        }
+        self.render_popup();
+    }
+
+    /// A folder for a list beside another has been read: its list shows beside the row it's
+    /// for, its first row level with that row (if that list is still open).
+    fn show_beside(&mut self, wait: BesideWait, content: std::result::Result<Vec<folder::Entry>, String>) {
+        let Some(index) = self.group.as_ref().filter(|open| open.folder.as_ref().is_some_and(|f| f.beside.len() >= wait.level)).map(|open| open.index) else {
+            return;
+        };
+        let network = places::on_network(&wait.dir.to_string_lossy());
+        let (entries, note) = match content {
+            Ok(entries) => (entries, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        let (children, dirs) = folder_children(&entries, network);
+        let note = note.or_else(|| children.is_empty().then(|| tr!("This folder is empty").to_string()));
+        let (shared, asks) = icon_asks(&children);
+        let size = (popup::LIST_ICON * self.layout.geo.scale).round() as u32;
+        if let Some(worker) = self.folder_icon_worker() {
+            for (k, sources) in asks {
+                worker.request(Job { generation: wait.id, item: index, size, part: Part::Child(k), sources, also: None });
+            }
+        }
+        let name_w = self.widest_row_name(&children);
+        let Some(params) = self.popup_params(index, children.len(), None) else { return };
+        let look = popup::FolderLook { back: false, max_columns: 1, max_rows: popup::LIST_ROWS, at_least: (0.0, 0.0), note: note.is_some(), list: true, name_w, switch: false };
+        let placed = self.group.as_ref().and_then(|open| {
+            let f = open.folder.as_ref()?;
+            let (parent, rightwards) = if wait.level == 0 { (&open.layout, f.rightwards) } else { (&f.beside.get(wait.level - 1)?.layout, f.rightwards) };
+            Some(popup::beside(&popup::Params { folder: Some(look), ..params }, look, parent, wait.row, rightwards))
+        });
+        let Some((layout, rightwards)) = placed else { return };
+        let glyphs = self.button_glyphs(&layout);
+        if self.log_groups {
+            log_info!("folder {} beside: {} shown, read in {} ms", wait.name, children.len(), wait.since.elapsed().as_millis());
+        }
+        let note = note.map(|n| n.encode_utf16().collect());
+        let b = Beside {
+            from_row: wait.row,
+            name: wait.name,
+            dir: wait.dir,
+            listing: wait.id,
+            children,
+            dirs,
+            note,
+            shared,
+            layout,
+            hovered: None,
+            pressed: None,
+            button: None,
+            pressed_button: None,
+            aim: None,
+            wheel_rest: 0,
+            bar_hot: false,
+            bar_drag: None,
+            glyphs,
+        };
+        if let Some(f) = self.group.as_mut().and_then(|open| open.folder.as_mut()) {
+            f.beside.truncate(wait.level);
+            f.beside.push(b);
+            f.rightwards = rightwards; // the next ones carry on this way
+        }
+        self.rehover_popup();
+        self.render_popup();
+    }
+
+    /// A row of a folder's lists clicked (or Open in its menu: `explicit`): a folder opens its
+    /// list beside at once; anything else opens (with a double click, when items open so).
+    fn list_click(&mut self, level: usize, k: usize, explicit: bool) -> Option<Action> {
+        let (name, target, is_dir) = self.list_entry(level, k)?;
+        let index = self.group.as_ref()?.index;
+        if is_dir {
+            self.stop_timer(TIMER_LIST_POINT);
+            self.list_point = Some((level, k));
+            self.open_beside(level, k);
+            return None;
+        }
+        let on = if level == 0 { Pressed::Child(index, k) } else { Pressed::Beside(level, k) };
+        if self.settings.double_click && !self.second_press && !explicit {
+            self.lone_click(on, &name, false);
+            return None;
+        }
+        self.close_group("launched an item");
+        self.launch_effect(index);
+        Some(Action::Launch(ItemConfig::new(name, target.to_string_lossy()), index, self.generation))
+    }
+
+    /// Whether a list beside's scroll bar thumb is being dragged: which list.
+    fn beside_bar_dragged(&self) -> Option<usize> {
+        let f = self.group.as_ref()?.folder.as_ref()?;
+        f.beside.iter().position(|b| b.bar_drag.is_some()).map(|k| k + 1)
+    }
+
+    /// Sends a list beside's rows `rows` rows on (back if negative); they glide there, as the
+    /// folder's own do. The lists beyond it close.
+    fn scroll_beside_rows(&mut self, level: usize, rows: i32) {
+        let reduced = self.reduced_motion;
+        let Some(f) = self.group.as_mut().and_then(|open| open.folder.as_mut()) else { return };
+        let Some(b) = f.beside.get_mut(level.wrapping_sub(1)) else { return };
+        if b.layout.max_scroll <= 0.0 {
+            return;
+        }
+        let from = b.aim.unwrap_or(b.layout.scroll);
+        let to = b.layout.scrolled(from, rows);
+        if (to - b.layout.scroll).abs() < 0.5 && b.aim.is_none() {
+            return;
+        }
+        if reduced {
+            b.layout.scroll = to;
+            b.aim = None;
+        } else {
+            b.aim = Some(to);
+        }
+        self.close_beside_from(level);
+        self.forget_list_point();
+        self.rehover_popup();
+        self.render_popup();
+    }
+
+    /// The mouse on a list beside another (`level`; the point on the screen): hover, a click on
+    /// a row or its button, a right-click for its menu, its scroll bar.
+    fn handle_beside(&mut self, msg: u32, level: usize, sx: i32, sy: i32) -> (Option<LRESULT>, Option<Action>) {
+        let done = Some(LRESULT(0));
+        let window = self.popup_window;
+        let hint_here = matches!(self.hint, Some(Pressed::Beside(l, _)) if l == level);
+        let Some(open) = self.group.as_mut() else { return (None, None) };
+        let index = open.index;
+        // Off the folder's own list and the other lists: nothing there is pointed at now.
+        let mut redraw = open.hovered.take().is_some();
+        if !open.tracking {
+            open.tracking = true;
+            if let Some(window) = window {
+                let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut track);
+                }
+            }
+        }
+        let Some(f) = open.folder.as_mut() else { return (None, None) };
+        redraw |= f.button.take().is_some() | std::mem::take(&mut f.bar_hot);
+        for (k, other) in f.beside.iter_mut().enumerate().filter(|(k, _)| k + 1 != level) {
+            let _ = k;
+            redraw |= other.hovered.take().is_some() | other.button.take().is_some() | std::mem::take(&mut other.bar_hot);
+        }
+        let Some(b) = f.beside.get_mut(level - 1) else { return (None, None) };
+        let (x, y) = ((sx - b.layout.x) as f32, (sy - b.layout.y) as f32);
+        let at = b.layout.hit(x, y);
+        let button = b.layout.button_at(x, y);
+        let bar = b.layout.bar_at(x, y);
+        match msg {
+            WM_MOUSEMOVE => {
+                if b.hovered != at || b.button != button || b.bar_hot != bar.is_some() {
+                    b.hovered = at;
+                    b.button = button;
+                    b.bar_hot = bar.is_some();
+                    redraw = true;
+                }
+                if hint_here && redraw {
+                    self.hint = None;
+                }
+                if redraw {
+                    self.render_popup();
+                }
+                self.point_at_row(level, at);
+                (done, None)
+            }
+            WM_LBUTTONDOWN => {
+                if let Some(part) = bar {
+                    b.pressed = None;
+                    b.pressed_button = None;
+                    if part == popup::BarPart::Thumb {
+                        b.bar_drag = Some(y - b.layout.thumb().map_or(0.0, |(top, _)| top));
+                        b.aim = None;
+                        if let Some(window) = window {
+                            unsafe {
+                                SetCapture(window);
+                            }
+                        }
+                        self.close_beside_from(level);
+                        self.render_popup();
+                    } else {
+                        let page = (b.layout.shown_rows() as i32 - 1).max(1);
+                        self.scroll_beside_rows(level, if part == popup::BarPart::Above { -page } else { page });
+                    }
+                    return (done, None);
+                }
+                b.pressed_button = button;
+                b.pressed = if button.is_some() { None } else { at };
+                self.note_press(at.filter(|_| button.is_none()).map(|k| Pressed::Beside(level, k)));
+                (done, None)
+            }
+            WM_LBUTTONUP => {
+                let (pressed_button, pressed) = (b.pressed_button.take(), b.pressed.take());
+                if button.is_some_and(|button| Some(button) == pressed_button && button == popup::Button::Explore) {
+                    let (name, dir) = (b.name.clone(), b.dir.clone());
+                    self.close_group("opened in File Explorer");
+                    self.launch_effect(index);
+                    return (done, Some(Action::Launch(ItemConfig::new(name, dir.to_string_lossy()), index, self.generation)));
+                }
+                let Some(k) = pressed.filter(|&k| Some(k) == at) else { return (done, None) };
+                (done, self.list_click(level, k, false))
+            }
+            WM_RBUTTONUP => match (at, system::cursor_pos()) {
+                (Some(k), Some(pt)) => (done, Some(Action::FolderMenu(pt, index, level, k))),
+                _ => (done, None),
+            },
+            _ => (None, None),
+        }
+    }
+
+    /// A list beside's thumb dragged with the pointer at screen y `sy`, or let go of.
+    fn drag_beside_bar(&mut self, level: usize, sy: i32, letting_go: bool) {
+        let Some(b) = self.group.as_mut().and_then(|open| open.folder.as_mut()).and_then(|f| f.beside.get_mut(level.wrapping_sub(1))) else { return };
+        let Some(grip) = b.bar_drag else { return };
+        if letting_go {
+            b.bar_drag = None;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.scroll_beside_rows(level, 0);
+            self.rehover_popup();
+            self.render_popup();
+            return;
+        }
+        let to = b.layout.scroll_for_thumb((sy - b.layout.y) as f32 - grip);
+        if (to - b.layout.scroll).abs() >= 0.5 {
+            b.layout.scroll = to;
             self.render_popup();
         }
     }
@@ -3866,7 +4413,30 @@ impl Dock {
                 self.launch_effect(index);
                 Some(Action::Launch(ItemConfig::new(name, dir.to_string_lossy()), index, self.generation))
             }
+            popup::Button::Switch => self.switch_view(index),
         }
+    }
+
+    /// The pop-up's switch: from now on this folder shows a list, or its icons (saved as When
+    /// clicked is in Properties), and it opens again that way at once.
+    fn switch_view(&mut self, index: usize) -> Option<Action> {
+        let item = self.items.get(index)?;
+        let label = edit::label_of(&item.cfg);
+        let (word, list) = if item.cfg.view() == View::List { ("grid", false) } else { ("list", true) };
+        let saved = self.editable().and_then(|(store, _)| store.edit(|doc| edit::set_text(doc, edit::Spot::dock(index), &label, "view", word)));
+        if let Err(e) = saved {
+            return Some(Action::Error(e));
+        }
+        log_info!("{label} shows {} from now on", if list { "a list" } else { "icons" });
+        self.popup_kept_at = system::cursor_pos();
+        self.close_group_now("switched how it shows");
+        if let Err(e) = self.reload_keeping_undo() {
+            return Some(Action::FileError(e));
+        }
+        if let Some((view, dir)) = self.folder_of(index) {
+            self.open_folder(index, view, dir);
+        }
+        None
     }
 
     /// Whether a folder pop-up's scroll bar thumb is being dragged.
@@ -3881,6 +4451,11 @@ impl Dock {
         let to = open.layout.scroll_for_thumb(y - grip);
         if (to - open.layout.scroll).abs() >= 0.5 {
             open.layout.scroll = to;
+            if let Some(f) = open.folder.as_mut() {
+                f.beside.clear(); // its rows move away from the lists beside it
+            }
+            self.beside_waiting = None;
+            self.forget_list_point();
             self.render_popup();
         }
     }
@@ -3904,6 +4479,9 @@ impl Dock {
     fn folder_click(&mut self, index: usize, k: usize, explicit: bool) -> Option<Action> {
         let open = self.group.as_ref()?;
         let f = open.folder.as_ref()?;
+        if f.view == View::List {
+            return self.list_click(0, k, explicit); // a folder opens its list beside instead
+        }
         let is_dir = f.dirs.get(k).copied().unwrap_or(false);
         let last = f.capped && k + 1 == f.dirs.len();
         let (view, mut trail) = (f.view, f.trail.clone());
@@ -3927,6 +4505,17 @@ impl Dock {
     /// turns add up to a notch first, as on the dock.
     fn popup_wheel(&mut self, wparam: WPARAM) {
         let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        // Over a list beside the folder's own: that list, three rows a notch.
+        if let Some(level) = system::cursor_pos().and_then(|pt| self.beside_at(pt.x, pt.y)) {
+            let Some(b) = self.group.as_mut().and_then(|open| open.folder.as_mut()).and_then(|f| f.beside.get_mut(level - 1)) else { return };
+            b.wheel_rest -= delta;
+            let rows = b.wheel_rest / WHEEL_NOTCH;
+            if rows != 0 {
+                b.wheel_rest -= rows * WHEEL_NOTCH;
+                self.scroll_beside_rows(level, rows.clamp(-6, 6) * 3);
+            }
+            return;
+        }
         let Some(f) = self.group.as_mut().and_then(|open| open.folder.as_mut()) else { return };
         f.wheel_rest -= delta; // turned toward you: on down the folder
         let rows = f.wheel_rest / WHEEL_NOTCH;
@@ -3934,7 +4523,9 @@ impl Dock {
             return;
         }
         f.wheel_rest -= rows * WHEEL_NOTCH;
-        self.scroll_rows(rows.clamp(-6, 6));
+        // A list's rows are short: three a notch, as Windows scrolls lines.
+        let per = if f.view == View::List { 3 } else { 1 };
+        self.scroll_rows(rows.clamp(-6, 6) * per);
     }
 
     /// A page up or down: the rows showing less one, so the last row seen stays in sight.
@@ -3959,6 +4550,13 @@ impl Dock {
         if (to - open.layout.scroll).abs() < 0.5 && f.aim.is_none() {
             return;
         }
+        if (to - from).abs() >= 0.5 && f.view == View::List {
+            // Its rows move away from the lists beside them: those close, and the row the
+            // pointer rested on has moved away (nothing opens until the pointer moves).
+            f.beside.clear();
+            self.beside_waiting = None;
+            self.list_point = None;
+        }
         if reduced {
             open.layout.scroll = to;
             f.aim = None;
@@ -3978,10 +4576,30 @@ impl Dock {
     /// with the screen (the dock's frames wait for each refresh). Whether it's still moving.
     fn step_popup_scroll(&mut self, dt: f32) -> bool {
         let reduced = self.reduced_motion;
+        let share = if reduced { 1.0 } else { 1.0 - (-dt * POPUP_SCROLL_RATE).exp() };
+        // The lists beside a folder's own glide the same way.
+        let (mut beside_moved, mut beside_moving) = (false, false);
+        for b in self.group.as_mut().and_then(|open| open.folder.as_mut()).into_iter().flat_map(|f| f.beside.iter_mut()) {
+            let Some(aim) = b.aim else { continue };
+            beside_moved = true;
+            let scroll = b.layout.scroll + (aim - b.layout.scroll) * share;
+            if (aim - scroll).abs() < 1.0 {
+                b.layout.scroll = aim;
+                b.aim = None;
+            } else {
+                b.layout.scroll = scroll;
+                beside_moving = true;
+            }
+        }
+        let Some(aim) = self.group.as_ref().and_then(|open| open.folder.as_ref()).and_then(|f| f.aim) else {
+            if beside_moved {
+                self.rehover_popup();
+                self.render_popup();
+            }
+            return beside_moving;
+        };
         let Some(open) = self.group.as_mut() else { return false };
         let Some(f) = open.folder.as_mut() else { return false };
-        let Some(aim) = f.aim else { return false };
-        let share = if reduced { 1.0 } else { 1.0 - (-dt * POPUP_SCROLL_RATE).exp() };
         let scroll = open.layout.scroll + (aim - open.layout.scroll) * share;
         let settled = (aim - scroll).abs() < 1.0;
         open.layout.scroll = if settled { aim } else { scroll };
@@ -3999,20 +4617,29 @@ impl Dock {
                 log_info!("folder scroll: {} frames in {} ms, the slowest drawn in {:.1} ms", frames + 1, since.elapsed().as_millis(), slowest.max(took).as_secs_f64() * 1000.0);
             }
         }
-        !settled
+        !settled || beside_moving
     }
 
     /// What's under the pointer in the pop-up now (after it scrolled under a still pointer).
     fn rehover_popup(&mut self) {
         let Some(pt) = system::cursor_pos() else { return };
+        let on_beside = self.beside_at(pt.x, pt.y);
         let Some(open) = self.group.as_mut() else { return };
         let (x, y) = ((pt.x - open.layout.x) as f32, (pt.y - open.layout.y) as f32);
-        open.hovered = open.layout.hit(x, y);
-        let button = open.layout.button_at(x, y);
-        let on_bar = open.layout.bar_at(x, y).is_some();
+        let mine = on_beside.is_none();
+        open.hovered = open.layout.hit(x, y).filter(|_| mine);
+        let button = open.layout.button_at(x, y).filter(|_| mine);
+        let on_bar = mine && open.layout.bar_at(x, y).is_some();
         if let Some(f) = open.folder.as_mut() {
             f.button = button;
             f.bar_hot = on_bar;
+            for (i, b) in f.beside.iter_mut().enumerate() {
+                let mine = on_beside == Some(i + 1);
+                let (x, y) = ((pt.x - b.layout.x) as f32, (pt.y - b.layout.y) as f32);
+                b.hovered = b.layout.hit(x, y).filter(|_| mine);
+                b.button = b.layout.button_at(x, y).filter(|_| mine);
+                b.bar_hot = mine && b.layout.bar_at(x, y).is_some();
+            }
         }
     }
 
@@ -4024,7 +4651,7 @@ impl Dock {
     /// Closes it after it has stayed `hold` (it takes no clicks meanwhile), then fades it out.
     /// With Windows' animations off, or while a test runs thousands of opens, it goes at once.
     fn close_group_after(&mut self, why: &str, hold: Duration) {
-        let Some((x, y)) = self.group.as_ref().map(|open| (open.layout.x, open.layout.y)) else { return };
+        let Some((x, y, _, _)) = self.popup_frame() else { return };
         if self.reduced_motion || !self.log_groups || self.popup_window.is_none() {
             self.close_group_now(why);
             return;
@@ -4071,11 +4698,14 @@ impl Dock {
             // Nothing about a folder's contents is kept: its icons are freed with it (and a glide
             // under way goes with it).
             self.folder_waiting = None;
+            self.beside_waiting = None;
+            self.list_point = None;
+            self.stop_timer(TIMER_LIST_POINT);
             if let Some(item) = self.items.get_mut(open.index) {
                 item.children.clear();
             }
         }
-        if matches!(self.hint, Some(Pressed::Child(..))) {
+        if matches!(self.hint, Some(Pressed::Child(..) | Pressed::Beside(..))) {
             self.hint = None;
         }
         if self.log_groups {
@@ -4090,13 +4720,16 @@ impl Dock {
     /// Draws the open group's pop-up; true if there's a picture to show.
     fn draw_popup(&mut self) -> bool {
         let Some(open) = &self.group else { return false };
-        let (Some(name_font), Some(wrapped), Some(title)) = (&self.popup_format, &self.popup_wrap_format, &self.popup_title_format) else {
+        let (Some(name_font), Some(wrapped), Some(title), Some(row)) = (&self.popup_format, &self.popup_wrap_format, &self.popup_title_format, &self.popup_row_format) else {
             return false;
         };
         let Some(item) = self.items.get(open.index) else { return false };
-        if self.renderer.begin_popup(open.layout.width, open.layout.height).is_err() {
+        // One window for the folder's own list and any beside it: each is drawn at its place.
+        let Some((fx, fy, fw, fh)) = self.popup_frame() else { return false };
+        if self.renderer.begin_popup(fw, fh).is_err() {
             return false;
         }
+        let at = |l: &popup::Layout| ((l.x - fx) as f32, (l.y - fy) as f32);
         // An item being dragged out of this group leaves a trace; where a dragged icon would
         // land shows as a bar.
         let dragged = self.drag.as_ref().filter(|drag| drag.index == open.index).and_then(|drag| drag.child);
@@ -4116,6 +4749,7 @@ impl Dock {
                 label: if hinted == Some(k) { &hint_text } else { &child.label },
                 dim: self.missing_children.contains(&(open.index, k)),
                 ghost: dragged == Some(k),
+                opens: open.folder.as_ref().is_some_and(|f| f.view == View::List && f.dirs.get(k).copied().unwrap_or(false)),
             })
             .collect();
         // A folder's title is where it is: the folder it's in, then its own name.
@@ -4124,7 +4758,7 @@ impl Dock {
             Some(trail) if !trail.is_empty() => trail[0].0.encode_utf16().collect(),
             _ => edit::shown_label_of(&item.cfg).encode_utf16().collect(),
         };
-        let fonts = popup::Fonts { name: name_font, wrapped, title };
+        let fonts = popup::Fonts { name: name_font, wrapped, title, row };
         let f = open.folder.as_ref();
         let state = popup::State {
             hovered: open.hovered,
@@ -4132,19 +4766,54 @@ impl Dock {
             button: f.and_then(|f| f.button),
             bar_hot: f.is_some_and(|f| f.bar_hot),
             bar_dragged: f.is_some_and(|f| f.bar_drag.is_some()),
+            open_row: f.and_then(|f| f.beside.first()).map(|b| b.from_row),
         };
         let measure = |text: &[u16], width: f32| self.text_height_in(text, wrapped, width);
         let note = open.folder.as_ref().and_then(|f| f.note.as_deref());
         let scale = self.layout.geo.scale;
-        popup::draw(&self.renderer.rt, &self.brush, &fonts, &open.layout, &name, &shown, state, scale, &measure, note);
-        if let Some(f) = &open.folder {
-            for (button, line) in &f.glyphs {
-                let alpha = if f.button == Some(*button) { 1.0 } else { 0.78 };
+        popup::draw(&self.renderer.rt, &self.brush, &fonts, &open.layout, &name, &shown, state, scale, &measure, note, at(&open.layout));
+        let stroke_glyphs = |glyphs: &[(popup::Button, ID2D1PathGeometry)], lit: Option<popup::Button>| {
+            for (button, line) in glyphs {
+                let alpha = if lit == Some(*button) { 1.0 } else { 0.78 };
                 unsafe {
                     self.brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha });
                 }
                 self.renderer.stroke(line, &self.brush, (1.6 * scale).max(1.0));
             }
+        };
+        if let Some(f) = &open.folder {
+            stroke_glyphs(&f.glyphs, f.button);
+            // The lists beside it, in the order they opened (each over the one before).
+            let hint_text: Vec<u16> = crate::text::t(DOUBLE_CLICK_HINT).encode_utf16().collect();
+            for (i, b) in f.beside.iter().enumerate() {
+                let level = i + 1;
+                let shown: Vec<popup::Shown> = b
+                    .children
+                    .iter()
+                    .enumerate()
+                    .map(|(k, child)| popup::Shown {
+                        icon: child.icon.as_ref(),
+                        label: if self.hint == Some(Pressed::Beside(level, k)) { &hint_text } else { &child.label },
+                        dim: false,
+                        ghost: false,
+                        opens: b.dirs.get(k).copied().unwrap_or(false),
+                    })
+                    .collect();
+                let state = popup::State {
+                    hovered: b.hovered,
+                    marker: None,
+                    button: b.button,
+                    bar_hot: b.bar_hot,
+                    bar_dragged: b.bar_drag.is_some(),
+                    open_row: f.beside.get(level).map(|next| next.from_row),
+                };
+                let name: Vec<u16> = b.name.encode_utf16().collect();
+                popup::draw(&self.renderer.rt, &self.brush, &fonts, &b.layout, &name, &shown, state, scale, &measure, b.note.as_deref(), at(&b.layout));
+                stroke_glyphs(&b.glyphs, b.button);
+            }
+        }
+        unsafe {
+            self.renderer.rt.SetTransform(&popup::moved(0.0, 0.0));
         }
         self.renderer.end().is_ok()
     }
@@ -4153,8 +4822,8 @@ impl Dock {
         if !self.draw_popup() {
             return false;
         }
-        let (Some(window), Some(open)) = (self.popup_window, &self.group) else { return false };
-        self.renderer.present_popup(window, open.layout.x, open.layout.y).is_ok()
+        let (Some(window), Some((x, y, _, _))) = (self.popup_window, self.popup_frame()) else { return false };
+        self.renderer.present_popup(window, x, y).is_ok()
     }
 
     /// The mouse on an open group's pop-up: hover, click to launch, right-click for its menu.
@@ -4163,12 +4832,31 @@ impl Dock {
         if msg == WM_MOUSEACTIVATE {
             return (Some(LRESULT(MA_NOACTIVATE as isize)), None); // never takes the focus
         }
+        // Where the pointer is: in the window, on the screen, and on the folder's own list (a
+        // folder's list shares the window with the lists opened beside it).
+        let (wx, wy) = point_from_lparam(lparam);
+        let (fx, fy) = self.popup_frame().map_or((0, 0), |(x, y, _, _)| (x, y));
+        let (sx, sy) = (wx + fx, wy + fy);
+        let (ox, oy) = self.group.as_ref().map_or((0, 0), |open| (open.layout.x - fx, open.layout.y - fy));
+        // A list beside's scroll bar thumb held: it has the mouse.
+        if let Some(level) = self.beside_bar_dragged() {
+            match msg {
+                WM_MOUSEMOVE => {
+                    self.drag_beside_bar(level, sy, false);
+                    return (done, None);
+                }
+                WM_LBUTTONUP => {
+                    self.drag_beside_bar(level, sy, true);
+                    return (done, None);
+                }
+                _ => {}
+            }
+        }
         // Dragging an item out of the pop-up, or a folder's scroll bar (the pop-up holds the mouse
         // meanwhile).
         match msg {
             WM_MOUSEMOVE if self.bar_dragged() => {
-                let (_, y) = point_from_lparam(lparam);
-                self.drag_bar(y as f32);
+                self.drag_bar((wy - oy) as f32);
                 return (done, None);
             }
             WM_LBUTTONUP if self.bar_dragged() => {
@@ -4198,15 +4886,25 @@ impl Dock {
                         self.scroll_rows(0);
                         self.render_popup();
                     }
+                    if let Some(level) = self.beside_bar_dragged() {
+                        self.drag_beside_bar(level, sy, true);
+                    }
                 }
                 return (done, None);
             }
             WM_LBUTTONUP => self.child_press = None, // a click, not a drag
             _ => {}
         }
-        let (x, y) = point_from_lparam(lparam);
+        // On a list beside the folder's own: that list's.
+        if self.drag.is_none() && self.child_press.is_none() && matches!(msg, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP) {
+            if let Some(level) = self.beside_at(sx, sy) {
+                return self.handle_beside(msg, level, sx, sy);
+            }
+        }
+        let (x, y) = (wx - ox, wy - oy);
         let Some(open) = self.group.as_mut() else { return (None, None) };
         let at = open.layout.hit(x as f32, y as f32);
+        let list = open.folder.as_ref().is_some_and(|f| f.view == View::List);
         match msg {
             WM_MOUSEMOVE => {
                 if !open.tracking {
@@ -4226,10 +4924,16 @@ impl Dock {
                     f.bar_hot = on_bar;
                     redraw = true;
                 }
+                // Off the lists beside it: nothing there is pointed at now.
+                if let Some(f) = open.folder.as_mut() {
+                    for b in &mut f.beside {
+                        redraw |= b.hovered.take().is_some() | b.button.take().is_some() | std::mem::take(&mut b.bar_hot);
+                    }
+                }
                 if open.hovered != at {
                     open.hovered = at;
                     // Off the item that said how to open it: its name again.
-                    if matches!(self.hint, Some(Pressed::Child(..))) {
+                    if matches!(self.hint, Some(Pressed::Child(..) | Pressed::Beside(..))) {
                         self.hint = None;
                     }
                     redraw = true;
@@ -4237,16 +4941,22 @@ impl Dock {
                 if redraw {
                     self.render_popup();
                 }
+                if list {
+                    self.point_at_row(0, at);
+                }
                 (done, None)
             }
             WM_MOUSELEAVE => {
                 open.tracking = false;
-                if matches!(self.hint, Some(Pressed::Child(..))) {
+                if matches!(self.hint, Some(Pressed::Child(..) | Pressed::Beside(..))) {
                     self.hint = None;
                 }
                 let had_button = open.folder.as_mut().and_then(|f| f.button.take()).is_some();
                 let had_bar = open.folder.as_mut().is_some_and(|f| std::mem::take(&mut f.bar_hot));
-                if open.hovered.take().is_some() || had_button || had_bar {
+                let had_beside = open.folder.as_mut().is_some_and(|f| {
+                    f.beside.iter_mut().fold(false, |any, b| any | b.hovered.take().is_some() | b.button.take().is_some() | std::mem::take(&mut b.bar_hot))
+                });
+                if open.hovered.take().is_some() || had_button || had_bar || had_beside {
                     self.render_popup();
                 }
                 (done, None)
@@ -4300,7 +5010,7 @@ impl Dock {
             WM_RBUTTONUP if open.folder.is_some() => {
                 let index = open.index;
                 match (at, system::cursor_pos()) {
-                    (Some(k), Some(pt)) => (done, Some(Action::FolderMenu(pt, index, k))),
+                    (Some(k), Some(pt)) => (done, Some(Action::FolderMenu(pt, index, 0, k))),
                     _ => (done, None),
                 }
             }
@@ -4571,9 +5281,13 @@ impl Dock {
             }
             // An open group never has the keyboard focus, so the dock looks: Esc, a click
             // anywhere else, or the pointer away from the dock and the pop-up for a moment.
-            if self.group.is_some() && !self.menu_open && self.drag.is_none() && self.child_press.is_none() && !self.bar_dragged() {
-                let on_popup = self.group.as_ref().is_some_and(|open| open.layout.covers(pt.x, pt.y));
-                let inside = over || on_popup;
+            if self.group.is_some() && !self.menu_open && self.drag.is_none() && self.child_press.is_none() && !self.bar_dragged() && self.beside_bar_dragged().is_none() {
+                let on_popup = self.group.as_ref().is_some_and(|open| open.layout.covers(pt.x, pt.y)) || self.beside_at(pt.x, pt.y).is_some();
+                let kept = self.popup_kept_at.is_some_and(|at| at.x == pt.x && at.y == pt.y);
+                if !kept {
+                    self.popup_kept_at = None;
+                }
+                let inside = over || on_popup || kept;
                 let seen = popup::Seen { inside, button_outside: !inside && system::mouse_buttons_down(), escape: system::escape_pressed() };
                 if let Some(why) = self.group.as_mut().and_then(|open| open.closer.update(seen, now)) {
                     self.close_group(&format!("{why:?}"));
@@ -4944,6 +5658,7 @@ impl Dock {
         let pointer_on = match on {
             Pressed::Item(index) => self.window_visible && self.hovered == Some(index),
             Pressed::Child(group, k) => self.group.as_ref().is_some_and(|open| open.index == group && open.hovered == Some(k)),
+            Pressed::Beside(level, k) => self.group.as_ref().and_then(|open| open.folder.as_ref()).and_then(|f| f.beside.get(level.wrapping_sub(1))).is_some_and(|b| b.hovered == Some(k)),
         };
         if !self.settings.double_click || !pointer_on || self.press.is_some() || self.drag.is_some() {
             return;
@@ -4952,7 +5667,7 @@ impl Dock {
         self.hint = Some(on);
         match on {
             Pressed::Item(_) => self.render(),
-            Pressed::Child(..) => {
+            Pressed::Child(..) | Pressed::Beside(..) => {
                 self.render_popup();
             }
         }
@@ -4962,7 +5677,7 @@ impl Dock {
     fn clear_hint(&mut self) {
         match self.hint.take() {
             Some(Pressed::Item(_)) if self.window_visible => self.render(),
-            Some(Pressed::Child(..)) if self.group.is_some() => {
+            Some(Pressed::Child(..) | Pressed::Beside(..)) if self.group.is_some() => {
                 self.render_popup();
             }
             _ => {}
@@ -4988,6 +5703,9 @@ impl Dock {
         let done = Some(LRESULT(0));
         if msg == self.taskbar_created && msg != 0 {
             log_info!("Explorer restarted");
+            // A new taskbar has no tray icons: the dock's goes in again.
+            self.tray = None;
+            self.apply_tray();
             self.schedule_recheck();
             return (done, None);
         }
@@ -5297,6 +6015,10 @@ impl Dock {
                 self.receive_folder();
                 (done, None)
             }
+            WM_TIMER if wparam.0 == TIMER_LIST_POINT => {
+                self.list_point_rested();
+                (done, None)
+            }
             WM_TIMER if wparam.0 == TIMER_FOLDER_SLOW => {
                 self.stop_timer(TIMER_FOLDER_SLOW);
                 self.folder_slow();
@@ -5423,6 +6145,11 @@ impl Dock {
                 (done, None)
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                if msg != WM_SETTINGCHANGE {
+                    if let Some(icon) = self.tray.as_mut() {
+                        icon.refresh(); // its size follows the screen's scale
+                    }
+                }
                 self.schedule_recheck();
                 (done, None)
             }
@@ -5466,7 +6193,25 @@ impl Dock {
                 (None, None)
             }
             WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID => {
-                self.summon();
+                self.summon(true);
+                (done, None)
+            }
+            WM_APP_TRAY => match tray::event(wparam, lparam) {
+                tray::Event::Select => {
+                    self.tray_select();
+                    (done, None)
+                }
+                tray::Event::Menu(x, y) => (done, Some(Action::TrayMenu(POINT { x, y }))),
+                tray::Event::Other => (done, None),
+            },
+            WM_TIMER if wparam.0 == TIMER_TRAY_RETRY => {
+                self.tray_tries = self.tray_tries.saturating_sub(1);
+                if self.tray_tries == 0 {
+                    self.stop_timer(TIMER_TRAY_RETRY);
+                    log_warn!("the tray never took the icon; it goes in when Explorer next starts");
+                } else {
+                    self.apply_tray();
+                }
                 (done, None)
             }
             WM_INPUT => {
@@ -5504,7 +6249,7 @@ impl Dock {
 
     fn needs_frames(&self) -> bool {
         self.popup_fading.is_some()
-            || self.group.as_ref().and_then(|open| open.folder.as_ref()).is_some_and(|f| f.aim.is_some())
+            || self.group.as_ref().and_then(|open| open.folder.as_ref()).is_some_and(|f| f.aim.is_some() || f.beside.iter().any(|b| b.aim.is_some()))
             || self.scroll_since.is_some()
             || self.arrow_glow != self.arrow_glow_goal()
             || self.reveal != self.reveal_target
@@ -6226,7 +6971,8 @@ fn run_action(hwnd: HWND, action: Option<Action>) {
         }
         Some(Action::Menu(pt, item)) => show_menu(hwnd, pt, item),
         Some(Action::ChildMenu(pt, group, child)) => show_child_menu(hwnd, pt, group, child),
-        Some(Action::FolderMenu(pt, index, k)) => show_folder_menu(hwnd, pt, index, k),
+        Some(Action::FolderMenu(pt, index, level, k)) => show_folder_menu(hwnd, pt, index, level, k),
+        Some(Action::TrayMenu(pt)) => show_tray_menu(hwnd, pt),
         Some(Action::Error(message)) => show_error(&message),
         Some(Action::FileError(message)) => system::warning(message),
         Some(Action::ConfirmReplace(index, label, new)) => confirm_replace(index, &label, &new),
@@ -6253,16 +6999,51 @@ fn run_action(hwnd: HWND, action: Option<Action>) {
     }
 }
 
+/// Why a folder shows nothing, in words, for its pop-up.
+fn failure_words(failure: folder::Failure, name: &str) -> String {
+    match failure {
+        folder::Failure::Gone => tr!("{folder} isn't there any more", folder = name).to_string(),
+        folder::Failure::Unreachable => tr!("{folder} can't be reached", folder = name).to_string(),
+        folder::Failure::Denied => tr!("Windows didn't allow opening {folder}", folder = name).to_string(),
+        folder::Failure::Other => tr!("{folder} couldn't be opened", folder = name).to_string(),
+    }
+}
+
+/// One thing in a folder, as a pop-up's item: its name, what it opens, its icon's sources.
+fn child_of(name: String, target: String, sources: Vec<IconSource>) -> Child {
+    Child { label: name.encode_utf16().collect(), cfg: ItemConfig::new(name, target), sources, icon: None, preview: None }
+}
+
+/// What's in a folder as a pop-up's items, and which of them are folders.
+fn folder_children(entries: &[folder::Entry], network: bool) -> (Vec<Child>, Vec<bool>) {
+    let children = entries.iter().map(|e| child_of(e.name.clone(), e.path.to_string_lossy().into_owned(), folder::icon_sources(e, network))).collect();
+    (children, entries.iter().map(|e| e.is_dir).collect())
+}
+
+/// One icon asked for, and one picture kept, for all the items that show the same one (a folder
+/// of 140 PDFs needs one): the items sharing each, by the first of them, and what to ask for, in
+/// order (so the first ones in sight come first).
+fn icon_asks(children: &[Child]) -> (HashMap<usize, Vec<usize>>, Vec<(usize, Vec<IconSource>)>) {
+    let mut first_with: HashMap<&[IconSource], usize> = HashMap::new();
+    let mut shared: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (k, c) in children.iter().enumerate() {
+        let first = *first_with.entry(c.sources.as_slice()).or_insert(k);
+        shared.entry(first).or_default().push(k);
+    }
+    let mut asks: Vec<(usize, Vec<IconSource>)> = shared.keys().map(|&k| (k, children[k].sources.clone())).collect();
+    asks.sort_by_key(|(k, _)| *k);
+    (shared, asks)
+}
+
 /// Right-click on something in a folder's pop-up: open it, or show where it is. What's in the
 /// folder is changed in File Explorer, not here.
-fn show_folder_menu(hwnd: HWND, pt: POINT, index: usize, k: usize) {
+fn show_folder_menu(hwnd: HWND, pt: POINT, index: usize, level: usize, k: usize) {
     let facts = with_dock(|dock| {
-        let child = dock.items.get(index)?.children.get(k)?;
         let f = dock.group.as_ref()?.folder.as_ref()?;
-        let last = f.capped && k + 1 == f.dirs.len();
-        let target = child.cfg.target.clone();
+        let last = level == 0 && f.capped && k + 1 == f.dirs.len();
+        let (_, target, _) = dock.list_entry(level, k)?;
         dock.menu_open = true;
-        Some((target, last))
+        Some((target.to_string_lossy().into_owned(), last))
     })
     .flatten();
     let Some((target, last)) = facts else { return };
@@ -6288,7 +7069,7 @@ fn show_folder_menu(hwnd: HWND, pt: POINT, index: usize, k: usize) {
     match choice {
         FOLDER_OPEN => {
             log_info!("menu: Open (in a folder)");
-            let action = with_dock(|dock| dock.folder_click(index, k, true)).flatten();
+            let action = with_dock(|dock| if level == 0 { dock.folder_click(index, k, true) } else { dock.list_click(level, k, true) }).flatten();
             run_action(hwnd, action);
         }
         FOLDER_LOCATION => {
@@ -6635,6 +7416,79 @@ fn show_menu(hwnd: HWND, pt: POINT, item: Option<usize>) {
     }
 }
 
+/// The tray icon's menu: bring the dock out, then the same as the end of the dock's own menu
+/// (Lock icons and Hide automatically only when changes can be saved, Dock settings, Exit).
+fn show_tray_menu(hwnd: HWND, pt: POINT) {
+    let Some((editable, locked, auto_hide)) = with_dock(|dock| {
+        dock.menu_open = true;
+        (dock.mode == Mode::Normal, dock.settings.locked, dock.settings.auto_hide)
+    }) else {
+        return;
+    };
+    let choice = unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            with_dock(|dock| dock.menu_open = false);
+            return;
+        };
+        let item = |flags, id: usize, text: &str| {
+            let _ = AppendMenuW(menu, flags, id, &HSTRING::from(text.replace('&', "&&")));
+        };
+        let line = || {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        };
+        item(MF_STRING, MENU_SHOW_DOCK, tr!("Show the dock"));
+        let _ = SetMenuDefaultItem(menu, MENU_SHOW_DOCK as u32, 0); // what a click does: in bold
+        line();
+        if editable {
+            item(if locked { MF_STRING | MF_CHECKED } else { MF_STRING }, MENU_LOCK, tr!("Lock icons"));
+            item(if auto_hide { MF_STRING | MF_CHECKED } else { MF_STRING }, MENU_AUTO_HIDE, tr!("Hide automatically"));
+        }
+        item(MF_STRING, MENU_SETTINGS, tr!("Dock settings..."));
+        line();
+        item(MF_STRING, MENU_EXIT, tr!("Exit Desktop Dock"));
+        // Opening away from the screen's edges the icon is near (the taskbar's corner).
+        let screen = system::screen_at(pt.x, pt.y);
+        let lower = screen.is_some_and(|s| pt.y > (s.top + s.bottom) / 2);
+        let righter = screen.is_some_and(|s| pt.x > (s.left + s.right) / 2);
+        let flags = TPM_RETURNCMD.0
+            | TPM_RIGHTBUTTON.0
+            | if lower { TPM_BOTTOMALIGN.0 } else { TPM_TOPALIGN.0 }
+            | if righter { TPM_RIGHTALIGN.0 } else { TPM_LEFTALIGN.0 };
+        // Required for the menu to close when clicking elsewhere (documented TrackPopupMenu quirk).
+        let _ = SetForegroundWindow(hwnd);
+        let choice = TrackPopupMenuEx(menu, flags, pt.x, pt.y, hwnd, None);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        choice.0 as usize
+    };
+    with_dock(|dock| dock.menu_open = false);
+    if let Some(name) = menu_name(choice) {
+        log_info!("tray menu: {name}");
+    }
+    let result = match choice {
+        MENU_SHOW_DOCK => {
+            with_dock(|dock| dock.summon(false));
+            None
+        }
+        MENU_LOCK => with_dock(|dock| dock.set_locked(!locked)),
+        MENU_AUTO_HIDE => with_dock(|dock| dock.set_auto_hide(!auto_hide)),
+        MENU_SETTINGS => {
+            if let Some(home) = with_dock(|dock| dock.home.clone()) {
+                open_window(&home, &["--settings".to_string()]);
+            }
+            None
+        }
+        MENU_EXIT => {
+            unsafe { PostQuitMessage(0) };
+            None
+        }
+        _ => None,
+    };
+    if let Some(Err(message)) = result {
+        show_error(&message);
+    }
+}
+
 /// Today's date as Recently removed writes it, to show today's removals by time only.
 fn removed_date_today() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -6664,6 +7518,7 @@ pub(crate) fn menu_name(choice: usize) -> Option<&'static str> {
         MENU_REMOVE => "Remove",
         MENU_LOCK => "Lock icons",
         MENU_AUTO_HIDE => "Hide automatically",
+        MENU_SHOW_DOCK => "Show the dock",
         MENU_ICON_CHOOSE => "Change icon",
         MENU_ADD_FILES => "Add file",
         MENU_ADD_FOLDER => "Add folder",
@@ -6929,6 +7784,7 @@ pub fn run(opened: store::Opened, store: Store, home: Home, started: Instant, sa
             dock.start_timer(TIMER_WELCOME, WELCOME_AFTER_MS);
         }
         dock.apply_hotkey();
+        dock.apply_tray();
         dock.removed = Some(Removed::new(&dock.home));
         dock.drag_window = create_drag_window().inspect_err(|e| log_warn!("no drag window: {}", e.message())).ok();
         dock.popup_window = create_popup_window(hwnd).inspect_err(|e| log_warn!("no group window: {}", e.message())).ok();

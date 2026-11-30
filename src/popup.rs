@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT, ID2D1Bitmap,
     ID2D1DCRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 use windows::Win32::Graphics::DirectWrite::{DWRITE_MEASURING_MODE_NATURAL, IDWriteTextFormat};
 
 use crate::config::Edge;
@@ -92,7 +92,19 @@ pub struct FolderLook {
     /// No items, only a message (an empty folder, one that can't be read): room for two lines
     /// of it under the title.
     pub note: bool,
+    /// Shown as a list, like a menu: a row each, with a small icon (`list_layout`). The widest
+    /// name's width in the row font, for how wide the list is.
+    pub list: bool,
+    pub name_w: f32,
+    /// The button that switches the folder between a list and icons, beside File Explorer's
+    /// (not when the dock can't be changed, or its icons are locked).
+    pub switch: bool,
 }
+
+/// A list shows at most this many rows (at 100%) before it scrolls.
+pub const LIST_ROWS: usize = 12;
+/// A list's icons, at 100%.
+pub const LIST_ICON: f32 = 20.0;
 
 /// The buttons a folder's pop-up has besides its items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +113,8 @@ pub enum Button {
     Back,
     /// Open the folder in File Explorer.
     Explore,
+    /// Show this folder the other way from now on: as a list, or as icons.
+    Switch,
 }
 
 /// A folder's scroll bar, when it scrolls: a thin rounded thumb in a lane of its own down the
@@ -166,6 +180,8 @@ pub struct Layout {
     pub buttons: Vec<(Button, Rect)>,
     /// A folder's scroll bar, if it scrolls.
     pub bar: Option<Bar>,
+    /// A folder shown as a list: its cells are rows (icon, then the name on one line).
+    pub list: bool,
 }
 
 /// The grid is about square, and no wider than this many columns, unless it wouldn't fit on
@@ -173,6 +189,9 @@ pub struct Layout {
 const MAX_COLUMNS: usize = 6;
 
 pub fn layout(p: &Params) -> Layout {
+    if let Some(look) = p.folder.filter(|look| look.list) {
+        return list_layout(p, look);
+    }
     let s = p.scale;
     let shadow = (13.0 * s).round();
     let pad = (12.0 * s).round();
@@ -258,7 +277,13 @@ pub fn layout(p: &Params) -> Layout {
             buttons.push((Button::Back, Rect::new(title.left - inset, top, title.left - inset + b, top + b)));
         }
         buttons.push((Button::Explore, Rect::new(title.right + inset - b, top, title.right + inset, top + b)));
-        title = Rect::new(title.left + b + 2.0 * s, title.top, title.right - b - 2.0 * s, title.bottom);
+        let mut side = b + 2.0 * s;
+        if look.switch {
+            let right = title.right + inset - b - 2.0 * s;
+            buttons.push((Button::Switch, Rect::new(right - b, top, right, top + b)));
+            side += b + 2.0 * s;
+        }
+        title = Rect::new(title.left + side, title.top, title.right - side, title.bottom);
     }
     let max_scroll = (rows - shown_rows) as f32 * cell_h;
     // The scroll bar: in the gap between the last column and the panel's edge, as tall as the
@@ -291,7 +316,123 @@ pub fn layout(p: &Params) -> Layout {
         Edge::Right => ((p.top + shadow - width).round() as i32, centred(height, p.screen_top, p.screen_bottom)),
     };
     let panel = Rect::new(shadow, shadow, shadow + panel_w, shadow + panel_h);
-    Layout { x, y, width: width as i32, height: height as i32, panel, title, cells, radius, shadow, margin, view, scroll: 0.0, max_scroll, row_h: cell_h, buttons, bar }
+    Layout { x, y, width: width as i32, height: height as i32, panel, title, cells, radius, shadow, margin, view, scroll: 0.0, max_scroll, row_h: cell_h, buttons, bar, list: false }
+}
+
+/// A folder shown as a list, like a menu: under the title, a row for each thing in it (a small
+/// icon, then its name on one line, cut short with "…" past the widest a list gets), at most
+/// `LIST_ROWS` in sight before it scrolls, with the grid's thin scroll bar. As wide as its
+/// widest name needs, within limits; placed as the grid is.
+fn list_layout(p: &Params, look: FolderLook) -> Layout {
+    let s = p.scale;
+    let shadow = (13.0 * s).round();
+    let radius = (10.0 * s).round();
+    let pad = (6.0 * s).round(); // round the rows, inside the panel
+    let margin = (4.0 * s).round();
+    let screen_margin = (8.0 * s).round();
+    let icon = (LIST_ICON * s).round();
+    let row_h = (28.0 * s).round().max((p.line_h + 8.0 * s).round());
+    let title_h = (p.line_h + 8.0 * s).round();
+    // In a row: the icon this far in, the name this far after it, and room at the end for the
+    // › a folder has.
+    let (inset, gap, chevron) = ((8.0 * s).round(), (9.0 * s).round(), (18.0 * s).round());
+    let lane_w = (10.0 * s).round();
+    let (narrowest, widest) = ((220.0 * s).round(), (360.0 * s).round());
+    // The rows that fit between where it opens and the far side of the screen (on a side edge,
+    // the screen's height: it opens beside the dock).
+    let room = match p.edge {
+        Edge::Top => p.screen_bottom - screen_margin - (p.top - shadow) - 2.0 * shadow,
+        Edge::Bottom => (p.top + shadow) - p.screen_top - screen_margin - 2.0 * shadow,
+        Edge::Left | Edge::Right => p.screen_bottom - p.screen_top - 2.0 * screen_margin - 2.0 * shadow,
+    } - 2.0 * pad
+        - title_h;
+    let fit_rows = ((room / row_h).floor() as usize).max(1);
+    let shown = if look.note { 0 } else { p.count.min(LIST_ROWS).min(fit_rows) };
+    let lane = if !look.note && p.count > shown { lane_w } else { 0.0 };
+    let content_w = inset + icon + gap + look.name_w.ceil() + chevron;
+    let panel_w = (2.0 * pad + content_w + lane).clamp(narrowest, widest.max(narrowest));
+    let items_h = if look.note { (2.0 * p.line_h + 4.0 * margin).round() } else { shown as f32 * row_h };
+    let panel_h = 2.0 * pad + title_h + items_h;
+    let (panel_w, panel_h) = (panel_w.max(look.at_least.0), panel_h.max(look.at_least.1));
+    let items_top = shadow + pad + title_h;
+    let (row_left, row_right) = (shadow + pad, shadow + panel_w - pad - lane);
+    let cells = (0..p.count)
+        .map(|k| {
+            let top = items_top + k as f32 * row_h;
+            let icon_top = (top + (row_h - icon) / 2.0).round();
+            let icon = Rect::new(row_left + inset, icon_top, row_left + inset + icon, icon_top + icon);
+            let label = Rect::new(icon.right + gap, top, row_right - chevron, top + row_h);
+            Cell { hit: Rect::new(row_left, top, row_right, top + row_h), icon, label }
+        })
+        .collect();
+    let view = Rect::new(shadow + 1.0, items_top, shadow + panel_w - 1.0, items_top + items_h);
+    // The title's buttons, as the grid has them, the title in the middle between them.
+    let mut buttons = Vec::new();
+    let b = (title_h - 4.0 * s).round();
+    let button_top = shadow + pad + ((title_h - b) / 2.0).round();
+    let (left_end, right_end) = (shadow + pad, shadow + panel_w - pad);
+    if look.back {
+        buttons.push((Button::Back, Rect::new(left_end, button_top, left_end + b, button_top + b)));
+    }
+    buttons.push((Button::Explore, Rect::new(right_end - b, button_top, right_end, button_top + b)));
+    let mut side = b + 2.0 * s;
+    if look.switch {
+        let right = right_end - b - 2.0 * s;
+        buttons.push((Button::Switch, Rect::new(right - b, button_top, right, button_top + b)));
+        side += b + 2.0 * s;
+    }
+    let title = Rect::new(left_end + side, shadow + pad, right_end - side, shadow + pad + title_h);
+    let max_scroll = if look.note { 0.0 } else { p.count.saturating_sub(shown) as f32 * row_h };
+    let bar = (lane > 0.0).then(|| {
+        let right = shadow + panel_w;
+        let gutter = pad + lane;
+        let inset = (4.0 * s).round();
+        Bar { lane: Rect::new(right - gutter, view.top, right, view.bottom), x: (right - gutter / 2.0).round(), top: view.top + inset, bottom: view.bottom - inset, least: (28.0 * s).round() }
+    });
+    let width = (panel_w + 2.0 * shadow).ceil();
+    let height = (panel_h + 2.0 * shadow).ceil();
+    let centred = |size: f32, from: f32, to: f32| {
+        let lowest = from + screen_margin;
+        let highest = (to - screen_margin - size).max(lowest);
+        (p.anchor_x - size / 2.0).clamp(lowest, highest).round() as i32
+    };
+    let (x, y) = match p.edge {
+        Edge::Top => (centred(width, p.screen_left, p.screen_right), (p.top - shadow).round() as i32),
+        Edge::Bottom => (centred(width, p.screen_left, p.screen_right), (p.top + shadow - height).round() as i32),
+        Edge::Left => ((p.top - shadow).round() as i32, centred(height, p.screen_top, p.screen_bottom)),
+        Edge::Right => ((p.top + shadow - width).round() as i32, centred(height, p.screen_top, p.screen_bottom)),
+    };
+    let panel = Rect::new(shadow, shadow, shadow + panel_w, shadow + panel_h);
+    Layout { x, y, width: width as i32, height: height as i32, panel, title, cells, radius, shadow, margin, view, scroll: 0.0, max_scroll, row_h, buttons, bar, list: true }
+}
+
+/// A folder's list opened beside a row of another list (`parent`, on the screen and scrolled as
+/// it is), like a menu's submenu: its first row level with that row, on the side `rightwards`
+/// says (the way the lists before it went), or on the other side if there isn't room there.
+/// Always on the screen, as tall as the screen allows. Whether it went rightwards.
+pub fn beside(p: &Params, look: FolderLook, parent: &Layout, row: usize, rightwards: bool) -> (Layout, bool) {
+    let s = p.scale;
+    // (Laid out as if it were on a side edge: it can be as tall as the screen.)
+    let mut l = list_layout(&Params { edge: Edge::Left, ..*p }, FolderLook { list: true, back: false, ..look });
+    let screen_margin = (8.0 * s).round();
+    let gap = (2.0 * s).round();
+    let (px, py) = (parent.x as f32, parent.y as f32);
+    let right_x = px + parent.panel.right + gap - l.panel.left;
+    let left_x = px + parent.panel.left - gap - l.panel.right;
+    // The window, shadow and all, stays on the screen, as the folder's own list does.
+    let (w, h) = (l.width as f32, l.height as f32);
+    let fits_right = right_x + w <= p.screen_right - screen_margin;
+    let fits_left = left_x >= p.screen_left + screen_margin;
+    let goes_right = if rightwards { fits_right || !fits_left } else { !fits_left && fits_right };
+    let (least_x, most_x) = (p.screen_left + screen_margin, p.screen_right - screen_margin - w);
+    let x = (if goes_right { right_x } else { left_x }).clamp(least_x, most_x.max(least_x));
+    // Its first row level with the row it's for (one half scrolled away: where it shows).
+    let row_top = (parent.cells.get(row).map_or(parent.view.top, |c| c.hit.top) - parent.scroll).clamp(parent.view.top, parent.view.bottom);
+    let (least_y, most_y) = (p.screen_top + screen_margin, p.screen_bottom - screen_margin - h);
+    let y = (py + row_top - l.view.top).clamp(least_y, most_y.max(least_y));
+    l.x = x.round() as i32;
+    l.y = y.round() as i32;
+    (l, goes_right)
 }
 
 impl Layout {
@@ -364,6 +505,22 @@ impl Layout {
                 vec![(cx + u * 0.3, cy - u * 1.4), (cx + u * 1.4, cy - u * 1.4), (cx + u * 1.4, cy - u * 0.3)],
                 vec![(cx + u * 1.4, cy - u * 1.4), (cx - u * 0.1, cy + u * 0.1)],
             ],
+            // In a list: four small squares (icons); in a grid: three lines, each with its dot
+            // (a list).
+            Button::Switch if self.list => [(-1.3, -1.3), (0.25, -1.3), (-1.3, 0.25), (0.25, 0.25)]
+                .iter()
+                .map(|&(x, y)| {
+                    let (l, t, side) = (cx + x * u, cy + y * u, 1.05 * u);
+                    vec![(l, t), (l + side, t), (l + side, t + side), (l, t + side), (l, t)]
+                })
+                .collect(),
+            Button::Switch => [-1.0, 0.0, 1.0]
+                .iter()
+                .flat_map(|&row| {
+                    let y = cy + row * u;
+                    [vec![(cx - u * 1.3, y), (cx - u * 1.0, y)], vec![(cx - u * 0.5, y), (cx + u * 1.3, y)]]
+                })
+                .collect(),
         }
     }
 
@@ -469,14 +626,18 @@ pub struct Shown<'a> {
     pub dim: bool,
     /// It's being dragged elsewhere: only a faint trace stays.
     pub ghost: bool,
+    /// A folder in a list: a › at the end of its row (it opens its own list).
+    pub opens: bool,
 }
 
 /// The pop-up's fonts: names (wrapping onto two lines, cut short with "…"), names wrapping in
-/// full (the pointed-at one, if it's longer), and the group's name.
+/// full (the pointed-at one, if it's longer), the group's name, and a list's rows (one line,
+/// from the left, cut short with "…").
 pub struct Fonts<'a> {
     pub name: &'a IDWriteTextFormat,
     pub wrapped: &'a IDWriteTextFormat,
     pub title: &'a IDWriteTextFormat,
+    pub row: &'a IDWriteTextFormat,
 }
 
 /// What's going on in the pop-up.
@@ -491,6 +652,13 @@ pub struct State {
     pub bar_dragged: bool,
     /// Where a dragged icon would land (a gap, as `gap_at`).
     pub marker: Option<usize>,
+    /// A list's row whose folder has its own list open beside it: it stays lit.
+    pub open_row: Option<usize>,
+}
+
+/// A move by (x, y), as Direct2D takes it.
+pub fn moved(x: f32, y: f32) -> Matrix3x2 {
+    Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: x, M32: y }
 }
 
 fn rgba(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -515,10 +683,14 @@ pub fn draw(
     scale: f32,
     measure: &dyn Fn(&[u16], f32) -> f32,
     note: Option<&[u16]>,
+    origin: (f32, f32),
 ) {
     let no_stroke = None::<&ID2D1StrokeStyle>;
     let panel = layout.panel;
     unsafe {
+        // Several lists share one window (a folder's list and those opened beside it): this one
+        // is drawn at its own place in it, and left there for what the dock draws on it.
+        rt.SetTransform(&moved(origin.0, origin.1));
         // Soft shadow all round, then a dark panel (names stay readable on any wallpaper) with a
         // light edge, like the dock's.
         let rings = layout.shadow as i32;
@@ -558,9 +730,12 @@ pub fn draw(
         let scrolls = layout.max_scroll > 0.0;
         if scrolls {
             rt.PushAxisAlignedClip(&layout.view.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
-            rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: -layout.scroll.round() });
+            rt.SetTransform(&moved(origin.0, origin.1 - layout.scroll.round()));
         }
-        for (k, (cell, item)) in layout.cells.iter().zip(items).enumerate() {
+        if layout.list {
+            draw_rows(rt, brush, fonts, layout, items, state, scale);
+        }
+        for (k, (cell, item)) in layout.cells.iter().zip(items).enumerate().filter(|_| !layout.list) {
             let on = state.hovered == Some(k) && !item.ghost;
             // The pointed-at item's highlight hugs its name: a short name a short highlight, a
             // name longer than two lines shown in full, the highlight growing down for it.
@@ -590,7 +765,7 @@ pub fn draw(
             rt.DrawText(item.label, font, &area.d2d(), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
         if scrolls {
-            rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
+            rt.SetTransform(&moved(origin.0, origin.1));
             rt.PopAxisAlignedClip();
         }
         // The scroll bar: a thin rounded thumb, faint until the pointer is on it; then a little
@@ -617,6 +792,41 @@ pub fn draw(
                 let bar = Rect::new(x - w / 2.0, cell.icon.top - 4.0 * scale, x + w / 2.0, cell.icon.bottom + 4.0 * scale);
                 brush.SetColor(&rgba(0.55, 0.78, 1.0, 1.0));
                 rt.FillRoundedRectangle(&rounded(bar, w / 2.0), brush);
+            }
+        }
+    }
+}
+
+/// A list's rows (in the scrolled view `draw` has set up): the pointed-at row, and the one whose
+/// folder's list is open beside it, lit; then each row's icon, its name, and a folder's ›.
+fn draw_rows(rt: &ID2D1DCRenderTarget, brush: &ID2D1SolidColorBrush, fonts: &Fonts, layout: &Layout, items: &[Shown], state: State, scale: f32) {
+    let first = (layout.scroll / layout.row_h).floor().max(0.0) as usize;
+    let in_sight = ((layout.view.bottom - layout.view.top) / layout.row_h).ceil() as usize + 1;
+    unsafe {
+        for (k, (cell, item)) in layout.cells.iter().zip(items).enumerate().skip(first).take(in_sight) {
+            let on = state.hovered == Some(k) || state.open_row == Some(k);
+            if on {
+                brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.16));
+                let lit = Rect::new(cell.hit.left, cell.hit.top + scale, cell.hit.right, cell.hit.bottom - scale);
+                rt.FillRoundedRectangle(&rounded(lit, 6.0 * scale), brush);
+            }
+            let opacity = if item.dim { 0.4 } else { 1.0 };
+            match item.icon {
+                Some(bitmap) => rt.DrawBitmap(bitmap, Some(&cell.icon.d2d()), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+                None => {
+                    brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.25));
+                    rt.FillRoundedRectangle(&rounded(cell.icon, cell.icon.width() * 0.2), brush);
+                }
+            }
+            brush.SetColor(&rgba(1.0, 1.0, 1.0, if item.dim { 0.6 } else if on { 1.0 } else { 0.92 }));
+            rt.DrawText(item.label, fonts.row, &cell.label.d2d(), brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            if item.opens {
+                // A small ›, centred in the room left for it at the row's end.
+                let (x, y, u) = ((cell.label.right + cell.hit.right) / 2.0, (cell.hit.top + cell.hit.bottom) / 2.0, 3.5 * scale);
+                brush.SetColor(&rgba(1.0, 1.0, 1.0, if on { 0.9 } else { 0.55 }));
+                let width = (1.4 * scale).max(1.0);
+                rt.DrawLine(Vector2 { X: x - u * 0.5, Y: y - u }, Vector2 { X: x + u * 0.5, Y: y }, brush, width, None);
+                rt.DrawLine(Vector2 { X: x + u * 0.5, Y: y }, Vector2 { X: x - u * 0.5, Y: y + u }, brush, width, None);
             }
         }
     }
@@ -652,7 +862,7 @@ mod tests {
     #[test]
     fn a_folder_is_at_most_as_wide_as_chosen_and_scrolls_past_its_rows() {
         let sized = |count, back, max_columns, max_rows| {
-            layout(&Params { folder: Some(FolderLook { back, max_columns, max_rows, at_least: (0.0, 0.0), note: false }), ..params(count) })
+            layout(&Params { folder: Some(FolderLook { back, max_columns, max_rows, at_least: (0.0, 0.0), note: false, list: false, name_w: 0.0, switch: false }), ..params(count) })
         };
         let folder = |count, back| sized(count, back, 4, 5);
         let grid = |l: &Layout| {
@@ -722,7 +932,7 @@ mod tests {
 
     #[test]
     fn going_back_in_a_folder_never_shrinks_it_from_under_the_pointer() {
-        let folder = |count, back, at_least| layout(&Params { folder: Some(FolderLook { back, max_columns: 4, max_rows: 5, at_least, note: false }), ..params(count) });
+        let folder = |count, back, at_least| layout(&Params { folder: Some(FolderLook { back, max_columns: 4, max_rows: 5, at_least, note: false, list: false, name_w: 0.0, switch: false }), ..params(count) });
         // Into a 140-item subfolder of a 14-item folder: it grows (taller, and its scroll bar's
         // lane wider).
         let project = folder(14, false, (0.0, 0.0));
@@ -744,7 +954,7 @@ mod tests {
 
     #[test]
     fn a_message_alone_gets_room_for_two_lines_not_for_tiles() {
-        let look = |note, at_least| Some(FolderLook { back: false, max_columns: 4, max_rows: 5, at_least, note });
+        let look = |note, at_least| Some(FolderLook { back: false, max_columns: 4, max_rows: 5, at_least, note, list: false, name_w: 0.0, switch: false });
         let note = layout(&Params { folder: look(true, (0.0, 0.0)), ..params(0) });
         let tiles = layout(&Params { folder: look(false, (0.0, 0.0)), ..params(3) });
         assert!(note.cells.is_empty() && note.bar.is_none() && note.max_scroll == 0.0);
@@ -831,6 +1041,117 @@ mod tests {
             let l = layout(&screen(Edge::Right, anchor, 1770.0, 9));
             assert!(l.y >= 0 && l.y + l.height <= 1080, "anchor {anchor}: {} + {}", l.y, l.height);
         }
+    }
+
+    fn list(count: usize, name_w: f32) -> Params {
+        Params { folder: Some(FolderLook { back: false, max_columns: 4, max_rows: 5, at_least: (0.0, 0.0), note: false, list: true, name_w, switch: false }), ..params(count) }
+    }
+
+    #[test]
+    fn a_list_is_a_row_each_and_scrolls_past_its_rows() {
+        let s = 1.5;
+        let few = layout(&list(5, 100.0));
+        assert!(few.list && few.cells.len() == 5 && few.bar.is_none() && few.max_scroll == 0.0);
+        assert_eq!(few.view.bottom - few.view.top, 5.0 * few.row_h, "all five in sight");
+        for pair in few.cells.windows(2) {
+            assert_eq!(pair[1].hit.top, pair[0].hit.bottom, "one under another, no gaps");
+            assert_eq!(pair[0].hit.left, pair[1].hit.left);
+        }
+        for cell in &few.cells {
+            assert_eq!(cell.icon.width(), (LIST_ICON * s).round(), "a small icon");
+            assert!(cell.icon.top >= cell.hit.top && cell.icon.bottom <= cell.hit.bottom, "inside its row");
+            assert!(cell.label.left > cell.icon.right && cell.label.right < cell.hit.right, "the name after it, room left for a ›");
+        }
+        // More than a list shows: 12 in sight, the rest scrolled to, with the scroll bar beside them.
+        let many = layout(&list(140, 100.0));
+        assert_eq!(many.cells.len(), 140);
+        assert_eq!(many.shown_rows(), LIST_ROWS);
+        assert_eq!(many.max_scroll, (140 - LIST_ROWS) as f32 * many.row_h);
+        let bar = many.bar.expect("a scroll bar");
+        assert!(many.cells.iter().all(|c| c.hit.right <= bar.lane.left), "the rows stop short of the bar");
+        assert_eq!(many.scrolled(0.0, 3), 3.0 * many.row_h, "three rows on");
+        assert_eq!(many.scrolled(0.0, 1000), many.max_scroll, "never past the end");
+    }
+
+    #[test]
+    fn a_list_is_as_wide_as_its_names_need_within_limits() {
+        let s = 1.5;
+        let (short, middling, long) = (layout(&list(5, 40.0)), layout(&list(5, 200.0 * s)), layout(&list(5, 2000.0)));
+        assert_eq!(short.panel.width(), (220.0 * s).round(), "never narrower than this");
+        assert_eq!(long.panel.width(), (360.0 * s).round(), "never wider: longer names end in …");
+        assert!(middling.panel.width() > short.panel.width() && middling.panel.width() < long.panel.width());
+        let cell = &middling.cells[0];
+        assert!(cell.label.right - cell.label.left >= 200.0 * s, "the widest name fits its row");
+        // Going into a subfolder, it never gets smaller than it was.
+        let kept = layout(&Params { folder: Some(FolderLook { at_least: (middling.panel.width(), middling.panel.height()), ..list(2, 40.0).folder.unwrap() }), ..list(2, 40.0) });
+        assert!(kept.panel.width() >= middling.panel.width() && kept.panel.height() >= middling.panel.height());
+    }
+
+    #[test]
+    fn a_list_row_is_hit_where_it_is_scrolled_or_not() {
+        let l = layout(&list(40, 100.0));
+        let middle = |c: &Cell| ((c.hit.left + c.hit.right) / 2.0, (c.hit.top + c.hit.bottom) / 2.0);
+        for k in [0, 5, 11] {
+            let (x, y) = middle(&l.cells[k]);
+            assert_eq!(l.hit(x, y), Some(k));
+        }
+        let (x, y) = middle(&l.cells[12]);
+        assert_eq!(l.hit(x, y), None, "the thirteenth is out of sight");
+        let scrolled = Layout { scroll: l.scrolled(0.0, 3), ..l.clone() };
+        let (x, y) = middle(&l.cells[0]);
+        assert_eq!(scrolled.hit(x, y), Some(3), "three rows on, the first row's place holds the fourth");
+        assert_eq!(l.hit(l.cells[0].hit.left - 2.0, y), None, "not beside the rows");
+    }
+
+    #[test]
+    fn a_list_opens_away_from_the_dock_and_stays_inside_the_work_area_on_every_edge() {
+        let screen = |edge, anchor, top, count| Params { anchor_x: anchor, top, edge, screen_right: 1920.0, screen_bottom: 1080.0, ..list(count, 150.0) };
+        for count in [1, 7, 40] {
+            let top = layout(&screen(Edge::Top, 1900.0, 150.0, count));
+            assert_eq!(top.y as f32 + top.panel.top, 150.0, "{count}: on the top, just under the dock");
+            assert!(top.x >= 0 && top.x + top.width <= 1920 && top.y + top.height <= 1080, "{count}: on the screen");
+            let bottom = layout(&screen(Edge::Bottom, 20.0, 930.0, count));
+            assert_eq!(bottom.y as f32 + bottom.panel.bottom, 930.0, "{count}: on the bottom, just over the dock");
+            assert!(bottom.y >= 0 && bottom.x >= 0, "{count}: on the screen");
+            let left = layout(&screen(Edge::Left, 1000.0, 150.0, count));
+            assert_eq!(left.x as f32 + left.panel.left, 150.0, "{count}: on the left, beside the dock");
+            assert!(left.y >= 0 && left.y + left.height <= 1080, "{count}: on the screen");
+            let right = layout(&screen(Edge::Right, 60.0, 1770.0, count));
+            assert_eq!(right.x as f32 + right.panel.right, 1770.0, "{count}: on the right, beside the dock");
+            assert!(right.y >= 0 && right.y + right.height <= 1080, "{count}: on the screen");
+        }
+        // A short screen shows fewer rows rather than run off it.
+        let short = layout(&Params { screen_bottom: 600.0, ..screen(Edge::Top, 960.0, 150.0, 40) });
+        assert!(short.shown_rows() < LIST_ROWS && short.y + short.height <= 600);
+    }
+
+    #[test]
+    fn a_list_beside_starts_level_with_its_row_and_goes_the_way_there_is_room() {
+        let screen = |anchor| Params { anchor_x: anchor, top: 150.0, screen_right: 1920.0, screen_bottom: 1080.0, ..list(20, 150.0) };
+        let look = list(8, 150.0).folder.unwrap();
+        let first_row = |l: &Layout| l.y as f32 + l.view.top;
+        let row_at = |l: &Layout, k: usize| l.y as f32 + l.cells[k].hit.top - l.scroll;
+        // In the middle of the screen: to the right, its first row level with row 3.
+        let parent = layout(&screen(700.0));
+        let (sub, right) = beside(&Params { count: 8, ..screen(700.0) }, look, &parent, 3, true);
+        assert!(right && sub.x as f32 + sub.panel.left > parent.x as f32 + parent.panel.right - 1.0, "beside it, on the right");
+        assert_eq!(first_row(&sub), row_at(&parent, 3));
+        assert!(sub.shown_rows() == 8 && sub.bar.is_none());
+        // Asked to carry on leftwards (the way the lists before went), with room there: left.
+        let (left, right) = beside(&Params { count: 8, ..screen(700.0) }, look, &parent, 3, false);
+        assert!(!right && left.x as f32 + left.panel.right < parent.x as f32 + parent.panel.left + 1.0);
+        // Near the screen's right edge there's no room on the right: it goes left.
+        let edge = layout(&screen(1900.0));
+        let (sub, right) = beside(&Params { count: 8, ..screen(1900.0) }, look, &edge, 0, true);
+        assert!(!right && sub.x as f32 + sub.panel.right < edge.x as f32 + edge.panel.left + 1.0 && sub.x >= 0);
+        // A parent scrolled three rows on: the row it's for is where it shows now.
+        let scrolled = Layout { scroll: parent.scrolled(0.0, 3), ..parent.clone() };
+        let (sub, _) = beside(&Params { count: 8, ..screen(700.0) }, look, &scrolled, 6, true);
+        assert_eq!(first_row(&sub), row_at(&scrolled, 6));
+        // A long list from a low row: moved up, never off the bottom; long ones scroll.
+        let (long, _) = beside(&Params { count: 200, ..screen(700.0) }, look, &parent, 11, true);
+        assert!(long.y + long.height <= 1080 && long.y >= 0);
+        assert!(long.bar.is_some() && long.shown_rows() == LIST_ROWS);
     }
 
     #[test]
