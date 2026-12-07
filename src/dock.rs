@@ -7765,12 +7765,20 @@ pub fn run(opened: store::Opened, store: Store, home: Home, started: Instant, sa
             Some(notice) => system::notice(notice),
             None => {}
         }
-        if system::is_elevated() {
-            log_warn!("running as administrator");
-            system::notice(
-                tr!("Desktop Dock is running as administrator, so everything it opens runs as administrator too, and Windows won't let you drag files onto it.\n\nStart it the normal way (not \"Run as administrator\") to avoid this.")
-                    .into(),
-            );
+        // Only rights the rest of the desktop doesn't have are worth a notice: where every
+        // program runs as administrator, there's no other way to start the dock, and drops work.
+        match system::rights() {
+            system::Rights::Normal => {}
+            system::Rights::AboveDesktop => {
+                log_warn!("running as administrator, unlike the rest of the desktop (started with Run as administrator, or by a program running as administrator)");
+                system::notice(
+                    tr!("Desktop Dock is running as administrator, so everything it opens runs as administrator too, and Windows won't let you drag files onto it.\n\nStart it the normal way (not \"Run as administrator\") to avoid this.")
+                        .into(),
+                );
+            }
+            system::Rights::LikeDesktop => log_info!(
+                "running as administrator, like the rest of the desktop (as when User Account Control is off, or on Windows' built-in Administrator account): files can still be dropped onto the dock, so no notice"
+            ),
         }
         let mut dock = Dock::new(Some(hwnd), opened.parsed.config, home, Some(store), opened.mode)?;
         if opened.unreadable {

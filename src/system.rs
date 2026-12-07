@@ -11,7 +11,9 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_ABANDONED,
     WAIT_OBJECT_0, WPARAM,
 };
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevation, TokenElevationType, TokenElevationTypeFull,
+};
 use windows::Win32::Storage::FileSystem::{FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FindFirstChangeNotificationW};
 use windows::Win32::System::Power::{POWERBROADCAST_SETTING, RegisterPowerSettingNotification};
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
@@ -414,15 +416,54 @@ pub fn watch_folder(dir: &std::path::Path) -> Option<HANDLE> {
     }
 }
 
-/// True when the dock runs as administrator: then everything it opens does too, and Windows
-/// blocks drag and drop from ordinary windows onto it.
-pub fn is_elevated() -> bool {
+/// The dock's rights, next to the rest of the desktop's (Explorer's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rights {
+    /// Ordinary rights, as a program started the normal way has.
+    Normal,
+    /// Administrator rights the rest of the desktop doesn't have ("Run as administrator", or
+    /// started by a program running as administrator): everything the dock opens runs as
+    /// administrator too, and Windows won't let files be dragged onto it from ordinary windows.
+    AboveDesktop,
+    /// Administrator rights, as the rest of the desktop has them (as when User Account Control is
+    /// off, or on Windows' built-in Administrator account): dropping files onto the dock works,
+    /// and nothing it opens has more rights than it would from Explorer.
+    LikeDesktop,
+}
+
+impl Rights {
+    /// `elevated`: the dock runs as administrator. `raised`: Windows raised it from ordinary
+    /// rights; not so when it has no ordinary rights to give, as when User Account Control is off
+    /// (None if that couldn't be read). `desktop`: whether Explorer's desktop runs as
+    /// administrator, when it's there to ask (the dock can start before it, at sign-in).
+    pub fn judge(elevated: bool, raised: Option<bool>, desktop: Option<bool>) -> Rights {
+        match (elevated, desktop, raised) {
+            (false, _, _) => Rights::Normal,
+            (true, Some(true), _) => Rights::LikeDesktop,
+            (true, Some(false), _) => Rights::AboveDesktop,
+            (true, None, Some(false)) => Rights::LikeDesktop,
+            (true, None, _) => Rights::AboveDesktop,
+        }
+    }
+}
+
+/// How the dock's rights compare with the desktop's (see `Rights`).
+pub fn rights() -> Rights {
+    let Some((elevated, raised)) = token_rights(unsafe { GetCurrentProcess() }) else { return Rights::Normal };
+    if !elevated {
+        return Rights::Normal;
+    }
+    Rights::judge(elevated, raised, desktop_elevated())
+}
+
+/// Whether `process` runs as administrator and, if so, whether Windows raised it from ordinary
+/// rights (None if that couldn't be read). None if its rights can't be read at all.
+fn token_rights(process: HANDLE) -> Option<(bool, Option<bool>)> {
     unsafe {
         let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
         let mut elevation = TOKEN_ELEVATION::default();
+        let mut kind = TOKEN_ELEVATION_TYPE::default();
         let mut size = 0u32;
         let read = GetTokenInformation(
             token,
@@ -431,8 +472,40 @@ pub fn is_elevated() -> bool {
             size_of::<TOKEN_ELEVATION>() as u32,
             &mut size,
         );
+        let raised = GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some(&mut kind as *mut TOKEN_ELEVATION_TYPE as *mut c_void),
+            size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut size,
+        )
+        .is_ok()
+        .then_some(kind == TokenElevationTypeFull);
         let _ = CloseHandle(token);
-        read.is_ok() && elevation.TokenIsElevated != 0
+        read.ok()?;
+        Some((elevation.TokenIsElevated != 0, raised))
+    }
+}
+
+/// Whether the desktop (the program showing it, normally Explorer) runs as administrator. None
+/// when there's no desktop yet, or it can't be asked.
+fn desktop_elevated() -> Option<bool> {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+    unsafe {
+        let shell = GetShellWindow();
+        if shell.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let rights = token_rights(process);
+        let _ = CloseHandle(process);
+        rights.map(|(elevated, _)| elevated)
     }
 }
 
@@ -1190,6 +1263,30 @@ fn cloaked(window: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_administrator_notice_is_only_for_rights_the_desktop_doesnt_have() {
+        use Rights::*;
+        // Started the normal way: nothing to say, whatever else is known.
+        assert_eq!(Rights::judge(false, Some(false), None), Normal);
+        assert_eq!(Rights::judge(false, None, Some(true)), Normal);
+        // "Run as administrator" (Windows raised it; Explorer runs without): the notice.
+        assert_eq!(Rights::judge(true, Some(true), Some(false)), AboveDesktop);
+        // The same before Explorer's desktop is there to ask: judged by how it got its rights.
+        assert_eq!(Rights::judge(true, Some(true), None), AboveDesktop);
+        // User Account Control off (or the built-in Administrator account): every program runs
+        // as administrator, Explorer too, and drops work. No notice, whether the dock starts
+        // before the desktop (at sign-in) or after it (a double-click).
+        assert_eq!(Rights::judge(true, Some(false), None), LikeDesktop);
+        assert_eq!(Rights::judge(true, Some(false), Some(true)), LikeDesktop);
+        // Explorer decides when it's there: another account's administrator copy started on an
+        // ordinary desktop still gets the notice; one raised on a desktop that runs as
+        // administrator anyway doesn't.
+        assert_eq!(Rights::judge(true, Some(false), Some(false)), AboveDesktop);
+        assert_eq!(Rights::judge(true, Some(true), Some(true)), LikeDesktop);
+        // Nothing known about either: the notice, as before.
+        assert_eq!(Rights::judge(true, None, None), AboveDesktop);
+    }
 
     #[test]
     fn messages_leave_out_windows_error_numbers() {
