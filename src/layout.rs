@@ -1,7 +1,7 @@
 //! Dock geometry. Pure arithmetic with no Windows calls, so it can be unit-tested.
 //! Sizes are physical pixels; window coordinates start at the dock window's top-left corner.
 
-use crate::config::{DockSettings, Edge, Overflow};
+use crate::config::{DockSettings, Edge, HoverZoom, Overflow};
 use crate::motion::ease_out;
 
 /// The lines a name shown under its icon (names shown for every icon) may take; past them it's
@@ -96,6 +96,11 @@ pub struct Scroll {
     pub max: f32,
     /// How far along they are now: 0 puts the first slot at the view's start.
     pub offset: f32,
+    /// Where the first slot starts at 0. (The view's start; while an end of the dock is dragged,
+    /// anywhere between there and where it starts on a dock showing everything.)
+    pub lead: f32,
+    /// How far the arrows have come out, 0 to 1 (1 but while an end is dragged).
+    pub shown: f32,
 }
 
 impl Scroll {
@@ -117,148 +122,354 @@ pub enum Arrow {
     Forward,
 }
 
+/// One of the dock's two ends along its edge: the left (the top, on a side) or the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Near,
+    Far,
+}
+
+/// Where an end can be taken hold of, at 100%: this far inside the panel (further where there's no
+/// arrow at the end), and this far outside it.
+const END_INSIDE: (f32, f32) = (4.0, 9.0);
+const END_OUTSIDE: f32 = 7.0;
+
 /// Lays the dock out for a monitor at `dpi`. `separators[i]` says whether item `i` is a separator.
 /// If the panel would be wider than `max_panel_width` (the screen, less a small margin), icons,
 /// gaps and padding shrink together, as little as possible, until it fits (like RocketDock); or,
-/// with `overflow` set to scroll, they keep their size and scroll between two arrows.
+/// with `overflow` set to scroll, they keep their size and scroll between two arrows. They scroll
+/// too once fewer show at a time than there are (`icons_at_a_time`), however long the screen is.
+#[cfg(test)]
 pub fn compute(settings: &DockSettings, separators: &[bool], dpi: u32, max_panel_width: Option<f32>) -> Layout {
-    let scale = dpi.max(48) as f32 / 96.0;
-    let px = |v: f32| (v * scale).round();
+    let plan = Plan::new(settings, separators, dpi, max_panel_width);
+    plan.lay_out(plan.at_rest(), None)
+}
 
-    let icons = separators.iter().filter(|separator| !**separator).count() as f32;
-    let separator_count = separators.len() as f32 - icons;
-    let natural = |icon: f32, gap: f32, pad: f32, sep: f32| {
-        (2.0 * pad - gap + icons * (icon + gap) + separator_count * sep).max(2.0 * pad)
-    };
+/// From `a` to `b`: exactly those at 0 and 1.
+fn between(a: f32, b: f32, t: f32) -> f32 {
+    if t <= 0.0 {
+        a
+    } else if t >= 1.0 {
+        b
+    } else {
+        a + (b - a) * t
+    }
+}
 
-    let mut icon = px(settings.icon_size).max(8.0);
-    let mut gap = px(settings.spacing);
-    let mut pad_x = px(12.0);
-    let mut pad_top = px(8.0);
-    let mut pad_bottom = px(10.0);
-    let mut sep_w = px(16.0);
-    // Scrolling: the arrows' length (enough to hit, even with small icons), their inset, and the
-    // room between each arrow and the icons: with the half gap each icon's slot has, an icon sits
-    // as far from an arrow as from the icon beside it.
-    let (arrow, inset, space) = ((icon * 0.4).round().max(px(18.0)), px(4.0), (gap / 2.0).max(px(4.0)).round());
-    let mut scroll_len = None;
-    if let Some(max) = max_panel_width.filter(|max| *max > 0.0) {
-        let full = natural(icon, gap, pad_x, sep_w);
-        // As many whole icons as fit between the arrows: the panel is just that long, as a dock
-        // that fits is just as long as its icons. (Only where at least one fits; else it shrinks
-        // after all.)
-        let ends = 2.0 * (inset + arrow + space);
-        let whole = ((max - ends) / (icon + gap)).floor();
-        if full > max && settings.overflow == Overflow::Scroll && whole >= 1.0 {
-            scroll_len = Some(ends + whole * (icon + gap));
-        } else if full > max {
-            let f = max / full;
-            let shrink = |v: f32| (v * f).floor();
-            icon = shrink(icon).max(8.0);
-            gap = shrink(gap);
-            pad_x = shrink(pad_x);
-            pad_top = shrink(pad_top);
-            pad_bottom = shrink(pad_bottom);
-            sep_w = shrink(sep_w).max(4.0);
-            // Whole pixels: make icons as big as still fits. (With no icons, only separators,
-            // the width doesn't depend on the icon size: no loop, or it would never end.)
-            while icons > 0.0 && natural(icon + 1.0, gap, pad_x, sep_w) <= max && icon < 1024.0 {
-                icon += 1.0;
-            }
-            while natural(icon, gap, pad_x, sep_w) > max && icon > 8.0 {
-                icon -= 1.0;
-            }
+/// The icons' size and the room around them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sizes {
+    icon: f32,
+    gap: f32,
+    pad_x: f32,
+    pad_top: f32,
+    pad_bottom: f32,
+    separator: f32,
+}
+
+impl Sizes {
+    /// How long a panel holding all of them is.
+    fn length(&self, icons: f32, separators: f32) -> f32 {
+        (2.0 * self.pad_x - self.gap + icons * (self.icon + self.gap) + separators * self.separator).max(2.0 * self.pad_x)
+    }
+
+    fn toward(&self, other: &Sizes, t: f32) -> Sizes {
+        Sizes {
+            icon: between(self.icon, other.icon, t),
+            gap: between(self.gap, other.gap, t),
+            pad_x: between(self.pad_x, other.pad_x, t),
+            pad_top: between(self.pad_top, other.pad_top, t),
+            pad_bottom: between(self.pad_bottom, other.pad_bottom, t),
+            separator: between(self.separator, other.separator, t),
         }
     }
-    // Scrolling, a separator takes an icon's room: whole icons always fill the room between the
-    // arrows, so the icons always reach just as close to them, wherever they're scrolled to.
-    if scroll_len.is_some() {
-        sep_w = icon + gap;
-    }
-    // A floating panel (the capsule) starts a little below the screen edge: everything on it moves
-    // down by that much, and the window reaches that much further.
-    let skin = crate::skin::skin(settings.style, settings.look, false);
-    let panel_top = px(skin.float);
-    pad_top += panel_top;
-    let hover_icon = px(settings.zoom_size).max(icon);
-    let shadow = px(13.0);
-    let label_h = if settings.show_labels { px(24.0 * settings.label_size / 12.5).round() } else { 0.0 };
-    let bounce = px(12.0);
+}
 
-    let mut slots = Vec::with_capacity(separators.len());
-    let mut x = 0.0;
-    for (item, &separator) in separators.iter().enumerate() {
-        let width = if separator { sep_w } else { icon + gap };
-        slots.push(Slot { item, left: x, width, separator });
-        x += width;
-    }
-    // Scrolling, the panel holds the arrows and as many icons as fit; otherwise it fits its
-    // slots exactly.
-    let panel_w = scroll_len.unwrap_or((2.0 * pad_x - gap + x).max(2.0 * pad_x));
-    let side = settings.edge.is_side();
-    // On top or bottom, names go under the icons (room at the ends for the outer ones' names);
-    // on a side, beside them, cut short beyond `label_w`, and the strip goes beside the panel.
-    let margin_x = shadow.max(px(70.0));
-    let (label_w, strip_w) = if side { (px(160.0), px(300.0)) } else { (0.0, 0.0) };
-    let panel_h = pad_top + icon + pad_bottom;
-    // Names shown for every icon: just past the panel, on up to `NAME_LINES` under the icons, or
-    // one line beside them on a side. A pointed-at icon's full name goes just past its grown icon,
-    // among them (the names it would run over fade out while it shows).
-    let always = settings.show_labels && settings.always_show_labels;
-    let line_h = (settings.label_size * 1.4 * scale).ceil();
-    let (names_top, names_h) = match (always, side) {
-        (false, _) => (0.0, 0.0),
-        (true, true) => (panel_h + px(8.0), label_w),
-        (true, false) => (panel_h + px(2.0), NAME_LINES as f32 * line_h),
-    };
-    // Where a pointed-at icon's name ends, away from the edge (past its grown icon).
-    let full_name_end = pad_top + hover_icon + if side { px(8.0) + label_w } else { px(3.0) + label_h };
-    // The strip goes past the names when every icon's name shows.
-    let past_names = if always { (names_top + names_h).max(full_name_end) - panel_h } else { 0.0 };
-    let (strip_top, strip_h) = (panel_h + px(6.0) + past_names, px(28.0));
-    let names_end = names_top + names_h - panel_h + shadow;
-    let below = if side {
-        ((hover_icon - icon - pad_bottom).max(0.0) + bounce + px(8.0) + label_w + shadow).max(names_end).max(strip_top + strip_w + shadow - panel_h)
-    } else {
-        ((hover_icon - icon - pad_bottom).max(0.0) + bounce + label_h + shadow).max(names_end).max(strip_top + strip_h + shadow - panel_h)
-    };
+/// How the panel is at a moment: at rest what the settings say (`Plan::at_rest`), and anything on
+/// the way while one of its ends is dragged or it settles after that.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pose {
+    /// How long the panel is.
+    pub len: f32,
+    /// How far the arrows have come out: 0 with every icon showing, 1 scrolling between them (the
+    /// separators then as wide as an icon).
+    pub arrows: f32,
+    /// How far the icons have shrunk: 0 at their own size, 1 as small as makes them all fit.
+    pub shrunk: f32,
+}
 
-    // Between the arrows (a whole number of icons long), scrolled 0 to begin with.
-    let scroll = scroll_len.map(|len| {
-        let (view_start, view_end) = (margin_x + inset + arrow + space, margin_x + len - inset - arrow - space);
-        let max = slots.iter().map(|slot| slot.left).find(|&left| x - left <= view_end - view_start + 0.5).unwrap_or(0.0);
-        Scroll { view_start, view_end, arrow, inset, space, total: x, max, offset: 0.0 }
-    });
-    let geo = Geometry {
-        scale,
-        icon,
-        hover_icon,
-        gap,
-        pad_top,
-        origin: margin_x + pad_x - gap / 2.0,
-        panel_left: margin_x,
-        panel_w,
-        panel_h,
-        panel_top,
-        // Round ends: half the panel's own height.
-        radius: skin.radius.map_or(((panel_h - panel_top) / 2.0).floor(), px),
-        shadow,
-        label_h,
-        bounce,
-        strip_top,
-        strip_h,
-        win_w: (panel_w + 2.0 * margin_x) as i32,
-        win_h: (panel_h + below).ceil() as i32,
-        edge: settings.edge,
-        label_w,
-        strip_w,
-        names_top,
-        names_h,
-        line_h,
-    };
-    let mut layout = Layout { geo, slots, scroll };
-    layout.set_offset(0.0);
-    layout
+/// A length the dock can come to rest at when one of its ends is let go of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rest {
+    /// That many icons at a time; 0 for as many as fit (`DockSettings::icons_at_a_time`).
+    pub icons: u32,
+    pub len: f32,
+    /// The icons scroll there.
+    pub arrows: bool,
+}
+
+/// What the dock's length depends on: its icons and separators, the settings and the screen.
+pub struct Plan<'a> {
+    settings: &'a DockSettings,
+    separators: &'a [bool],
+    scale: f32,
+    max: Option<f32>,
+    /// At their own size, and shrunk until they all fit (the same when they do already).
+    own: Sizes,
+    fitted: Sizes,
+    arrow: f32,
+    inset: f32,
+    space: f32,
+}
+
+impl<'a> Plan<'a> {
+    pub fn new(settings: &'a DockSettings, separators: &'a [bool], dpi: u32, max_panel_width: Option<f32>) -> Self {
+        let scale = dpi.max(48) as f32 / 96.0;
+        let px = |v: f32| (v * scale).round();
+        let own = Sizes { icon: px(settings.icon_size).max(8.0), gap: px(settings.spacing), pad_x: px(12.0), pad_top: px(8.0), pad_bottom: px(10.0), separator: px(16.0) };
+        // Scrolling: the arrows' length (enough to hit, even with small icons), their inset, and the
+        // room between each arrow and the icons: with the half gap each icon's slot has, an icon sits
+        // as far from an arrow as from the icon beside it.
+        let (arrow, inset, space) = ((own.icon * 0.4).round().max(px(18.0)), px(4.0), (own.gap / 2.0).max(px(4.0)).round());
+        let max = max_panel_width.filter(|max| *max > 0.0);
+        let mut plan = Plan { settings, separators, scale, max, own, fitted: own, arrow, inset, space };
+        if let Some(max) = max.filter(|_| plan.too_long()) {
+            plan.fitted = plan.shrunk_to(max);
+        }
+        plan
+    }
+
+    /// The icons, and the separators, there are.
+    fn counts(&self) -> (f32, f32) {
+        let icons = self.separators.iter().filter(|separator| !**separator).count() as f32;
+        (icons, self.separators.len() as f32 - icons)
+    }
+
+    fn length(&self, sizes: &Sizes) -> f32 {
+        let (icons, separators) = self.counts();
+        sizes.length(icons, separators)
+    }
+
+    /// At their own size, they don't all fit along the screen.
+    fn too_long(&self) -> bool {
+        self.max.is_some_and(|max| self.length(&self.own) > max)
+    }
+
+    /// Smaller together, as little as makes them all fit in `max`.
+    fn shrunk_to(&self, max: f32) -> Sizes {
+        let (icons, _) = self.counts();
+        let f = max / self.length(&self.own);
+        let shrink = |v: f32| (v * f).floor();
+        let own = &self.own;
+        let mut to = Sizes {
+            icon: shrink(own.icon).max(8.0),
+            gap: shrink(own.gap),
+            pad_x: shrink(own.pad_x),
+            pad_top: shrink(own.pad_top),
+            pad_bottom: shrink(own.pad_bottom),
+            separator: shrink(own.separator).max(4.0),
+        };
+        // Whole pixels: make icons as big as still fits. (With no icons, only separators,
+        // the width doesn't depend on the icon size: no loop, or it would never end.)
+        while icons > 0.0 && self.length(&Sizes { icon: to.icon + 1.0, ..to }) <= max && to.icon < 1024.0 {
+            to.icon += 1.0;
+        }
+        while self.length(&to) > max && to.icon > 8.0 {
+            to.icon -= 1.0;
+        }
+        to
+    }
+
+    /// An arrow and the room around it, at each end of a scrolling dock.
+    fn end(&self) -> f32 {
+        self.inset + self.arrow + self.space
+    }
+
+    /// Scrolling, how far apart the icons are (a separator takes an icon's room).
+    pub fn pitch(&self) -> f32 {
+        self.own.icon + self.own.gap
+    }
+
+    /// A scrolling dock with `icons` whole icons between its arrows.
+    fn scrolled(&self, icons: f32) -> f32 {
+        2.0 * self.end() + icons * self.pitch()
+    }
+
+    /// How many whole icons fit between the arrows on this screen.
+    fn most(&self) -> f32 {
+        self.max.map_or(self.separators.len() as f32, |max| ((max - 2.0 * self.end()) / self.pitch()).floor())
+    }
+
+    /// Between the arrows of a scrolling dock `len` long, and everything on it end to end.
+    pub fn view_and_total(&self, len: f32) -> (f32, f32) {
+        (len - 2.0 * self.end(), self.separators.len() as f32 * self.pitch())
+    }
+
+    /// The panel as the settings have it.
+    pub fn at_rest(&self) -> Pose {
+        let all = self.length(&self.own);
+        let chosen = self.settings.icons_at_a_time;
+        // As many whole icons as fit between the arrows (or as many as were asked for): the panel
+        // is just that long, as a dock that fits is just as long as its icons. (Only where at
+        // least one fits; else it shrinks after all.)
+        let icons = if chosen > 0 { self.most().min(chosen as f32) } else { self.most() };
+        let scrolls = if chosen > 0 {
+            // (Only where that makes the dock shorter.)
+            icons < self.separators.len() as f32 && self.scrolled(icons) < all
+        } else {
+            self.too_long() && self.settings.overflow == Overflow::Scroll
+        };
+        if scrolls && icons >= 1.0 {
+            Pose { len: self.scrolled(icons), arrows: 1.0, shrunk: 0.0 }
+        } else if self.too_long() {
+            Pose { len: self.length(&self.fitted), arrows: 0.0, shrunk: 1.0 }
+        } else {
+            Pose { len: all, arrows: 0.0, shrunk: 0.0 }
+        }
+    }
+
+    /// Every length the dock can come to rest at when one of its ends is let go of, shortest first:
+    /// so many icons at a time and, last, all of them (or as many as fit). Only that one when
+    /// there's nothing to choose between.
+    pub fn rests(&self) -> Vec<Rest> {
+        let all = self.length(&self.own);
+        let count = self.separators.len() as u32;
+        let (least, most) = crate::config::ICONS_AT_A_TIME;
+        let fit = self.most().max(0.0) as u32;
+        let whole = !self.too_long();
+        // (As many as fit is the last one, below.)
+        let up_to = if whole { count.min(fit.saturating_add(1)) } else { fit }.min(most + 1);
+        let mut rests: Vec<Rest> =
+            (least..up_to).map(|icons| Rest { icons, len: self.scrolled(icons as f32), arrows: true }).filter(|rest| rest.len < all).collect();
+        rests.push(if whole { Rest { icons: 0, len: all, arrows: false } } else { Rest { icons: 0, len: self.scrolled(fit.max(1) as f32), arrows: true } });
+        rests
+    }
+
+    /// Lays everything out for `pose`. While an end is dragged `along` is the whole length of the
+    /// screen the dock centres on: the window then covers all of it, and only what's drawn in it
+    /// changes as the panel grows and shrinks. Otherwise the window is just big enough.
+    pub fn lay_out(&self, pose: Pose, along: Option<i32>) -> Layout {
+        let (settings, scale) = (self.settings, self.scale);
+        let px = |v: f32| (v * scale).round();
+        let Sizes { icon, gap, pad_x, pad_top, pad_bottom, separator } = self.own.toward(&self.fitted, pose.shrunk);
+        // Scrolling, a separator takes an icon's room: whole icons always fill the room between the
+        // arrows, so the icons always reach just as close to them, wherever they're scrolled to.
+        let sep_w = between(separator, icon + gap, pose.arrows);
+        // A floating panel (the capsule) starts a little below the screen edge: everything on it moves
+        // down by that much, and the window reaches that much further.
+        let skin = crate::skin::skin(settings.style, settings.look, false);
+        let panel_top = px(skin.float);
+        let pad_top = pad_top + panel_top;
+        let hover_icon = px(settings.zoom_size).max(icon);
+        let shadow = px(13.0);
+        let label_h = if settings.show_labels { px(24.0 * settings.label_size / 12.5).round() } else { 0.0 };
+        let bounce = px(12.0);
+        // Room for the chosen movements: some go further than the bounce.
+        let moves = bounce.max((crate::effects::reach(settings) * hover_icon).ceil());
+
+        let mut slots = Vec::with_capacity(self.separators.len());
+        let mut x = 0.0;
+        for (item, &separator) in self.separators.iter().enumerate() {
+            let width = if separator { sep_w } else { icon + gap };
+            slots.push(Slot { item, left: x, width, separator });
+            x += width;
+        }
+        // Scrolling, the panel holds the arrows and as many icons as fit; otherwise it fits its
+        // slots exactly.
+        let panel_w = pose.len;
+        let side = settings.edge.is_side();
+        // On top or bottom, names go under the icons (room at the ends for the outer ones' names);
+        // on a side, beside them, cut short beyond `label_w`, and the strip goes beside the panel.
+        // (Magnifying, the panel grows longer: by less than one and a half times what an icon
+        // grows by at either end, see `Layout::swell`.)
+        let longer = if settings.hover_zoom == HoverZoom::Magnify && pose.arrows == 0.0 { ((hover_icon - icon) * 1.5 + shadow).ceil() } else { 0.0 };
+        let margin_x = shadow.max(px(70.0)).max(longer);
+        // The window: the panel and that margin, or (an end dragged) the screen's length and it, the
+        // panel in the middle, on the very pixel it's on at rest (see `Layout::window_x`).
+        let own_w = (panel_w + 2.0 * margin_x) as i32;
+        let (win_w, panel_left) = match along {
+            None => (own_w, margin_x),
+            Some(along) => (along + 2 * margin_x as i32, 2.0 * margin_x + ((along - own_w) / 2) as f32),
+        };
+        let (label_w, strip_w) = if side { (px(160.0), px(300.0)) } else { (0.0, 0.0) };
+        let panel_h = pad_top + icon + pad_bottom;
+        // Names shown for every icon: just past the panel, on up to `NAME_LINES` under the icons, or
+        // one line beside them on a side. A pointed-at icon's full name goes just past its grown icon,
+        // among them (the names it would run over fade out while it shows).
+        let always = settings.show_labels && settings.always_show_labels;
+        let line_h = (settings.label_size * 1.4 * scale).ceil();
+        let (names_top, names_h) = match (always, side) {
+            (false, _) => (0.0, 0.0),
+            (true, true) => (panel_h + px(8.0), label_w),
+            (true, false) => (panel_h + px(2.0), NAME_LINES as f32 * line_h),
+        };
+        // Where a pointed-at icon's name ends, away from the edge (past its grown icon).
+        let full_name_end = pad_top + hover_icon + if side { px(8.0) + label_w } else { px(3.0) + label_h };
+        // The strip goes past the names when every icon's name shows.
+        let past_names = if always { (names_top + names_h).max(full_name_end) - panel_h } else { 0.0 };
+        let (strip_top, strip_h) = (panel_h + px(6.0) + past_names, px(28.0));
+        let names_end = names_top + names_h - panel_h + shadow;
+        let below = if side {
+            ((hover_icon - icon - pad_bottom).max(0.0) + moves + px(8.0) + label_w + shadow).max(names_end).max(strip_top + strip_w + shadow - panel_h)
+        } else {
+            ((hover_icon - icon - pad_bottom).max(0.0) + moves + label_h + shadow).max(names_end).max(strip_top + strip_h + shadow - panel_h)
+        };
+
+        // Where the first slot starts when the icons aren't scrolled.
+        let first = pad_x - gap / 2.0;
+        // Between the arrows (a whole number of icons long), scrolled 0 to begin with.
+        let scroll = (pose.arrows > 0.0 || along.is_some()).then(|| {
+            let end = between(0.0, self.end(), pose.arrows);
+            let (view_start, view_end) = (panel_left + end, panel_left + panel_w - end);
+            let max = match along {
+                None => slots.iter().map(|slot| slot.left).find(|&left| x - left <= view_end - view_start + 0.5).unwrap_or(0.0),
+                // (Dragged, the view ends anywhere, whole icons or not.)
+                Some(_) => (x - (view_end - view_start)).max(0.0),
+            };
+            Scroll {
+                view_start,
+                view_end,
+                arrow: self.arrow,
+                inset: self.inset,
+                space: self.space,
+                total: x,
+                max,
+                offset: 0.0,
+                lead: panel_left + between(first, end, pose.arrows),
+                shown: pose.arrows,
+            }
+        });
+        let geo = Geometry {
+            scale,
+            icon,
+            hover_icon,
+            gap,
+            pad_top,
+            origin: panel_left + first,
+            panel_left,
+            panel_w,
+            panel_h,
+            panel_top,
+            // Round ends: half the panel's own height.
+            radius: skin.radius.map_or(((panel_h - panel_top) / 2.0).floor(), px),
+            shadow,
+            label_h,
+            bounce,
+            strip_top,
+            strip_h,
+            win_w,
+            win_h: (panel_h + below).ceil() as i32,
+            edge: settings.edge,
+            label_w,
+            strip_w,
+            names_top,
+            names_h,
+            line_h,
+        };
+        let mut layout = Layout { geo, slots, scroll };
+        layout.set_offset(0.0);
+        layout
+    }
 }
 
 impl Geometry {
@@ -451,11 +662,12 @@ impl Layout {
     }
 
     /// Pointer over the shown dock (or over a taskbar beside it, on the way there), with a few
-    /// pixels' grace.
+    /// pixels' grace: along it, as far out as an end can be taken hold of.
     pub fn pointer_over(&self, place: &Place, x: i32, y: i32) -> bool {
         let (start, end) = self.panel_span();
         let (along, away, from_dock) = place.locate(x, y);
-        along >= start - 4 && along < end + 4 && away >= 0 && from_dock <= self.geo.reach() as i32 + 4
+        let grace = (END_OUTSIDE * self.geo.scale).ceil() as i32;
+        along >= start - grace && along < end + grace && away >= 0 && from_dock <= self.geo.reach() as i32 + 4
     }
 }
 
@@ -493,7 +705,7 @@ impl Layout {
     pub fn set_offset(&mut self, offset: f32) {
         if let Some(s) = &mut self.scroll {
             s.offset = offset.clamp(0.0, s.max_offset());
-            self.geo.origin = s.view_start - s.offset;
+            self.geo.origin = s.lead - s.offset;
         }
     }
 
@@ -505,6 +717,13 @@ impl Layout {
             return s.max_offset();
         }
         self.slots.iter().map(|slot| slot.left).filter(|&left| left <= offset + 0.5).fold(0.0, f32::max)
+    }
+
+    /// The place to rest nearest to `offset` (`settled` never goes further along).
+    pub fn nearest(&self, offset: f32) -> f32 {
+        let max = self.max_offset();
+        let starts = self.slots.iter().map(|slot| slot.left).filter(|&left| left <= max + 0.5);
+        starts.min_by(|a, b| (a - offset).abs().total_cmp(&(b - offset).abs())).unwrap_or(0.0)
     }
 
     /// The arrow at a point in window coordinates: anywhere on that end of the panel, short of
@@ -519,6 +738,24 @@ impl Layout {
             Some(Arrow::Back)
         } else if x >= s.view_end && x < g.panel_left + g.panel_w {
             Some(Arrow::Forward)
+        } else {
+            None
+        }
+    }
+
+    /// The end of the dock at a point in window coordinates, to drag it by: a few pixels each side
+    /// of the panel's edge, short of the arrow there.
+    pub fn end_at(&self, x: f32, y: f32) -> Option<End> {
+        let g = &self.geo;
+        if !(0.0..=g.panel_h).contains(&y) {
+            return None;
+        }
+        let inside = g.scale * if self.scroll.is_some() { END_INSIDE.0 } else { END_INSIDE.1 };
+        let reaches = |from_end: f32| (-END_OUTSIDE * g.scale..=inside).contains(&from_end);
+        if reaches(x - g.panel_left) {
+            Some(End::Near)
+        } else if reaches(g.panel_left + g.panel_w - x) {
+            Some(End::Far)
         } else {
             None
         }
@@ -749,6 +986,80 @@ pub fn icon_rect(g: &Geometry, slot: &Slot, hover_t: f32, bounce: f32) -> (f32, 
     if settled { (x.round(), y.round(), size) } else { (x, y, size) }
 }
 
+/// Magnifying: the icons beside the pointer grow too, less and less the further they are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Wave {
+    /// How far it has risen: 0 (every icon at rest) to 1.
+    pub level: f32,
+    /// Window x of the pointer: the wave is highest there.
+    pub at: f32,
+    /// How much the icons make room for each other: 1, the dock grows longer; 0, it stays as long
+    /// as it is and they overlap.
+    pub spread: f32,
+}
+
+/// How far the wave reaches either way, in icons.
+const WAVE_REACH: f32 = 2.6;
+
+/// What a `Wave` does to the dock, in pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swell {
+    /// How much each item's icon has grown, and how far it has moved along (by item).
+    pub grow: Vec<f32>,
+    pub shift: Vec<f32>,
+    /// How far the panel's start and end have moved.
+    pub start: f32,
+    pub end: f32,
+}
+
+impl Layout {
+    /// The icons as `wave` has them (none while it's down). What's under the pointer stays under it:
+    /// the icons spread out from there, as far as there's room on the screen, which goes `from`
+    /// `to` in window coordinates.
+    pub fn swell(&self, wave: Wave, (from, to): (f32, f32)) -> Option<Swell> {
+        let g = &self.geo;
+        let (first, last) = (self.slots.first()?, self.slots.last()?);
+        if wave.level <= 0.0 {
+            return None;
+        }
+        let (start, end) = (g.origin + first.left, g.origin + last.left + last.width);
+        let at = wave.at.clamp(start, end);
+        let most = (g.hover_icon - g.icon) * crate::effects::smooth(wave.level);
+        let grow: Vec<f32> = self
+            .slots
+            .iter()
+            .map(|slot| {
+                let away = (slot.center(g) - at).abs() / (WAVE_REACH * (g.icon + g.gap));
+                if slot.separator || away >= 1.0 { 0.0 } else { most * (away * std::f32::consts::FRAC_PI_2).cos().powi(2) }
+            })
+            .collect();
+        // Each slot as wide as its icon needs now, laid out from the one under the pointer.
+        let wide = |k: usize| self.slots[k].width + grow[k];
+        let under = self.slots.iter().rposition(|slot| g.origin + slot.left <= at).unwrap_or(0);
+        let slot = &self.slots[under];
+        let mut lefts = vec![0.0; self.slots.len()];
+        lefts[under] = at - (at - g.origin - slot.left) / slot.width.max(1.0) * wide(under);
+        for k in under + 1..lefts.len() {
+            lefts[k] = lefts[k - 1] + wide(k - 1);
+        }
+        for k in (0..under).rev() {
+            lefts[k] = lefts[k + 1] - wide(k);
+        }
+        let (before, after) = (start - lefts[0], lefts[lefts.len() - 1] + wide(lefts.len() - 1) - end);
+        let part = |needs: f32, room: f32| if needs <= room.max(0.0) { 1.0 } else { room.max(0.0) / needs };
+        let much = wave.spread * part(before, g.panel_left - from).min(part(after, to - g.panel_left - g.panel_w));
+        let shift = self.slots.iter().enumerate().map(|(k, slot)| (lefts[k] + wide(k) / 2.0 - slot.center(g)) * much).collect();
+        Some(Swell { grow, shift, start: -before * much, end: after * much })
+    }
+}
+
+/// Where a magnified icon is drawn (as `icon_rect`): `grow` pixels bigger, `shift` along.
+pub fn swollen_rect(g: &Geometry, slot: &Slot, grow: f32, shift: f32, bounce: f32) -> (f32, f32, f32) {
+    let size = g.icon + grow;
+    let (x, y) = (slot.center(g) + shift - size / 2.0, g.pad_top + bounce);
+    if grow == 0.0 && shift == 0.0 && bounce == 0.0 { (x.round(), y.round(), size) } else { (x, y, size) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -760,6 +1071,83 @@ mod tests {
     /// Window x of an item's centre, as drawn now.
     fn centre(layout: &Layout, item: usize) -> f32 {
         layout.slot_of(item).unwrap().center(&layout.geo)
+    }
+
+    fn magnified(count: usize, screen: Option<f32>) -> Layout {
+        let settings = DockSettings { hover_zoom: HoverZoom::Magnify, zoom_size: 110.0, ..settings() };
+        compute(&settings, &(0..count).map(|k| k == 4).collect::<Vec<bool>>(), 96, screen)
+    }
+
+    /// Magnify: what's under the pointer stays under it, icons never overlap, nothing jumps as the
+    /// pointer moves on, and the panel stays in its window.
+    #[test]
+    fn a_magnified_dock_makes_room_around_the_pointer() {
+        let layout = magnified(12, None);
+        let g = layout.geo;
+        let (start, end) = (g.origin, g.origin + g.panel_w - 2.0 * (g.origin - g.panel_left));
+        let mut before: Option<Swell> = None;
+        let mut x = start;
+        while x <= end {
+            let swell = layout.swell(Wave { level: 1.0, at: x, spread: 1.0 }, (-10_000.0, 10_000.0)).unwrap();
+            let places: Vec<(f32, f32)> = layout.slots.iter().map(|slot| (slot.center(&g) + swell.shift[slot.item], if slot.separator { 1.0 } else { g.icon + swell.grow[slot.item] })).collect();
+            for pair in places.windows(2) {
+                let clear = (pair[1].0 - pair[1].1 / 2.0) - (pair[0].0 + pair[0].1 / 2.0);
+                assert!(clear > 3.0, "icons {clear} apart with the pointer at {x}");
+            }
+            if let Some(item) = layout.hit_test(x, 20.0) {
+                let (centre, size) = places[item];
+                assert!((x - centre).abs() <= size / 2.0 + g.gap / 2.0 + 0.1, "the icon pointed at is still under the pointer at {x}");
+                assert!(places.iter().all(|&(_, other)| other <= size + 0.1), "and the biggest");
+            }
+            assert!(g.panel_left + swell.start >= g.shadow, "the window has room at its start: {}", g.panel_left + swell.start);
+            assert!(g.panel_left + g.panel_w + swell.end <= g.win_w as f32 - g.shadow, "and at its end");
+            if let Some(before) = before.replace(swell.clone()) {
+                let most = swell.shift.iter().zip(&before.shift).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                assert!(most <= 1.6, "an icon jumped {most} pixels as the pointer moved one, at {x}");
+            }
+            x += 1.0;
+        }
+    }
+
+    #[test]
+    fn a_flat_or_resting_wave_leaves_the_dock_as_long_as_it_is() {
+        let layout = magnified(12, None);
+        let at = centre(&layout, 6);
+        assert_eq!(layout.swell(Wave { level: 0.0, at, spread: 1.0 }, (0.0, 5000.0)), None);
+        let flat = layout.swell(Wave { level: 1.0, at, spread: 0.0 }, (0.0, 5000.0)).unwrap();
+        assert!(flat.shift.iter().all(|shift| shift.abs() < 0.001) && flat.start.abs() < 0.001 && flat.end.abs() < 0.001);
+        assert!((flat.grow[6] - (layout.geo.hover_icon - layout.geo.icon)).abs() < 0.01, "full size right under the pointer");
+        assert!(flat.grow[7] > 1.0 && flat.grow[7] < flat.grow[6], "less beside it");
+        assert_eq!((flat.grow[4], flat.grow[0]), (0.0, 0.0), "nothing for a separator, or far away");
+        // Half way up, about half of it.
+        let half = layout.swell(Wave { level: 0.5, at, spread: 1.0 }, (0.0, 5000.0)).unwrap();
+        assert!((half.grow[6] * 2.0 - flat.grow[6]).abs() < 0.01);
+    }
+
+    /// A dock that fills the screen has no room to grow: the panel stays on the screen.
+    #[test]
+    fn a_magnified_dock_never_passes_the_ends_of_the_screen() {
+        for count in [12, 24, 60] {
+            let layout = magnified(count, Some(1600.0));
+            let g = layout.geo;
+            let window = layout.window_x(0, 1600) as f32;
+            let screen = (8.0 - window, 1592.0 - window);
+            for k in 0..=200 {
+                let at = g.panel_left + g.panel_w * k as f32 / 200.0;
+                let swell = layout.swell(Wave { level: 1.0, at, spread: 1.0 }, screen).unwrap();
+                assert!(g.panel_left + swell.start >= screen.0 - 1.0 && g.panel_left + g.panel_w + swell.end <= screen.1 + 1.0, "{count} icons, pointer at {at}: {} to {}", swell.start, swell.end);
+            }
+        }
+    }
+
+    /// Movements that go further than the bounce get a deeper window; by default it's as it was.
+    #[test]
+    fn the_window_has_room_for_the_movements_chosen() {
+        use crate::config::LaunchEffect;
+        let plain = compute(&settings(), &[false; 6], 96, None).geo;
+        let zooming = compute(&DockSettings { launch_effect: LaunchEffect::Zoom, ..settings() }, &[false; 6], 96, None).geo;
+        assert_eq!(zooming.win_h - plain.win_h, (0.35f32 * 64.0).ceil() as i32 - 12);
+        assert_eq!((zooming.win_w, zooming.panel_w, zooming.panel_h), (plain.win_w, plain.panel_w, plain.panel_h), "and nothing else changes");
     }
 
     #[test]
@@ -1197,6 +1585,99 @@ mod tests {
                 assert!(scroll.view_len() >= g.icon + g.gap && scroll.total > scroll.view_len(), "{edge:?} dpi {dpi}");
                 assert_eq!((g.origin, scroll.offset), (scroll.view_start, 0.0), "{edge:?} dpi {dpi}: it starts at the first icon");
             }
+        }
+    }
+
+    fn at_a_time(icons: u32) -> DockSettings {
+        DockSettings { icons_at_a_time: icons, ..settings() }
+    }
+
+    #[test]
+    fn with_a_number_chosen_the_dock_is_only_that_long_and_the_rest_scroll() {
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            for dpi in [96, 120, 144, 192] {
+                for overflow in [Overflow::Shrink, Overflow::Scroll] {
+                    let s = DockSettings { edge, overflow, ..at_a_time(10) };
+                    let layout = compute(&s, &[false; 50], dpi, Some(1904.0 * dpi as f32 / 96.0));
+                    let g = layout.geo;
+                    assert_eq!(g.icon, (53.0 * g.scale).round(), "{edge:?} {dpi} {overflow:?}: at their own size");
+                    assert_eq!(layout.whole_in_view(), (0..10).collect::<Vec<_>>(), "{edge:?} {dpi} {overflow:?}");
+                    let s = layout.scroll.unwrap();
+                    assert_eq!((g.origin, s.shown), (s.view_start, 1.0), "{edge:?} {dpi}: arrows, and it starts at the first icon");
+                    assert_eq!(layout.max_offset(), 40.0 * (g.icon + g.gap), "{edge:?} {dpi}: as far as the last ten");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_that_makes_the_dock_no_shorter_changes_nothing() {
+        for (icons, count) in [(10, 10), (10, 4), (99, 25), (12, 12)] {
+            let (chosen, usual) = (compute(&at_a_time(icons), &vec![false; count], 96, Some(1904.0)), compute(&settings(), &vec![false; count], 96, Some(1904.0)));
+            assert_eq!((chosen.geo, chosen.slots, chosen.scroll), (usual.geo, usual.slots, None), "{icons} at a time of {count}");
+        }
+        // Eleven of twelve with arrows is shorter than all twelve; with only separators more, it isn't.
+        assert!(compute(&at_a_time(11), &[false; 12], 96, Some(1904.0)).scroll.is_some());
+        let mut items = vec![false; 10];
+        items.push(true);
+        assert!(compute(&at_a_time(10), &items, 96, Some(1904.0)).scroll.is_none());
+    }
+
+    #[test]
+    fn a_number_the_screen_has_no_room_for_gives_as_many_as_fit() {
+        for overflow in [Overflow::Shrink, Overflow::Scroll] {
+            let s = DockSettings { overflow, ..at_a_time(40) };
+            let layout = compute(&s, &[false; 60], 96, Some(1904.0));
+            assert_eq!(layout.geo.icon, 53.0);
+            assert_eq!(layout.whole_in_view().len(), 29, "{overflow:?}: the same as scrolling along the whole screen");
+            assert_eq!(layout.geo, compute(&scrolling(), &[false; 60], 96, Some(1904.0)).geo);
+        }
+        // Not even three fit: as many as do, and with no room for one, they shrink after all.
+        assert_eq!(compute(&at_a_time(3), &[false; 60], 96, Some(190.0)).whole_in_view().len(), 2);
+        assert!(compute(&at_a_time(3), &[false; 60], 96, Some(100.0)).scroll.is_none());
+    }
+
+    #[test]
+    fn the_lengths_an_end_can_be_dragged_to_are_those_the_settings_give() {
+        for items in [vec![false; 25], small_dock(), full_dock(), vec![false; 60]] {
+            for overflow in [Overflow::Shrink, Overflow::Scroll] {
+                let base = DockSettings { overflow, ..settings() };
+                let plan = Plan::new(&base, &items, 96, Some(LAPTOP));
+                let rests = plan.rests();
+                for pair in rests.windows(2) {
+                    assert!(pair[0].len < pair[1].len, "each longer than the one before: {pair:?}");
+                }
+                for rest in &rests[..rests.len() - 1] {
+                    let s = DockSettings { icons_at_a_time: rest.icons, ..base.clone() };
+                    let layout = compute(&s, &items, 96, Some(LAPTOP));
+                    assert_eq!((layout.geo.panel_w, layout.scroll.is_some()), (rest.len, true), "{} of {}", rest.icons, items.len());
+                }
+                let last = rests[rests.len() - 1];
+                assert_eq!(last.icons, 0, "and last, as many as fit");
+                if !last.arrows {
+                    assert_eq!(compute(&base, &items, 96, Some(LAPTOP)).geo.panel_w, last.len);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_end_is_taken_hold_of_at_the_panels_edge_only() {
+        for (s, items, inside) in [(at_a_time(10), vec![false; 50], 4.0), (settings(), vec![false; 8], 9.0)] {
+            let layout = compute(&s, &items, 96, Some(1904.0));
+            let g = layout.geo;
+            let (left, right) = (g.panel_left, g.panel_left + g.panel_w);
+            for (x, end) in [(left - 7.0, Some(End::Near)), (left - 8.0, None), (left + inside, Some(End::Near)), (left + inside + 1.0, None)] {
+                assert_eq!(layout.end_at(x, 20.0), end, "{x} of {left}");
+            }
+            for (x, end) in [(right + 7.0, Some(End::Far)), (right + 8.0, None), (right - inside, Some(End::Far)), (right - inside - 1.0, None)] {
+                assert_eq!(layout.end_at(x, 20.0), end, "{x} of {right}");
+            }
+            assert_eq!(layout.end_at(left, g.panel_h + 1.0), None, "not below the panel");
+            assert_eq!(layout.hit_test(left + inside, 20.0).filter(|&item| layout.slot_of(item).unwrap().center(&g) - g.icon / 2.0 <= left + inside), None, "short of the first icon");
+            // Wherever an end can be taken hold of, the pointer counts as on the dock.
+            let place = Place { edge: Edge::Top, start: 0, screen_edge: 0, dock_edge: 0 };
+            assert!(layout.pointer_over(&place, (left - 7.0) as i32, 20) && layout.pointer_over(&place, (right + 6.0) as i32, 20));
         }
     }
 

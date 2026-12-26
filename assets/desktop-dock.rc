@@ -36,56 +36,60 @@ END
 // must match the constants in src/settings.rs.
 
 // The window: sections on the left (drawn by the window, Windows 11 style), the section's
-// title and its page on the right (page area 110,26 - 480,272: pages are 370 x 246). At most
+// title and its page on the right (page area 118,30 - 484,270: pages are 366 x 240). At most
 // 300 units tall, so it fits a 1080-line laptop screen at 150% (a unit test checks every page).
 // The layouts are in units of this 9-point font; the text shows a point larger (chrome.rs), so
 // controls leave room for that.
-100 DIALOGEX 0, 0, 486, 300
+// The settings pages share one grid: labels at 0, their controls from 100 to 310 (a slider's track
+// too, which starts and ends 5 inside it), a slider's value at 320, a row every 18, the first 16
+// below its heading, 12 between groups. Room kept for a note that's short, or empty, closes up
+// (settings.rs, NOTES).
+100 DIALOGEX 0, 0, 494, 300
 STYLE DS_SHELLFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN
 EXSTYLE WS_EX_APPWINDOW
 CAPTION "Desktop Dock settings"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-  CONTROL         "", 1001, "ListBox", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_TABSTOP, 4, 6, 100, 288
-  LTEXT           "", 1004, 110, 4, 370, 20
-  LTEXT           "Changes show on the dock as you make them.", 1002, 110, 277, 216, 18
-  PUSHBUTTON      "Revert all changes", 1003, 330, 280, 88, 14
-  PUSHBUTTON      "Close", IDCANCEL, 422, 280, 58, 14
+  CONTROL         "", 1001, "ListBox", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_TABSTOP, 6, 8, 100, 284
+  LTEXT           "", 1004, 118, 8, 366, 18
+  LTEXT           "Changes show on the dock as you make them.", 1002, 118, 275, 210, 20
+  PUSHBUTTON      "Revert all changes", 1003, 334, 278, 88, 14
+  PUSHBUTTON      "Close", IDCANCEL, 426, 278, 58, 14
 END
 
 // Items: every item on the dock, and the selected one's properties.
-101 DIALOGEX 0, 0, 370, 246
+101 DIALOGEX 0, 0, 366, 240
 STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-  CONTROL         "", 1101, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 0, 0, 140, 210
-  PUSHBUTTON      "Add...", 1102, 0, 214, 68, 14
-  PUSHBUTTON      "Group...", 1106, 72, 214, 68, 14
-  PUSHBUTTON      "Remove", 1103, 0, 231, 46, 14
-  PUSHBUTTON      "Up", 1104, 48, 231, 45, 14
-  PUSHBUTTON      "Down", 1105, 95, 231, 45, 14
+  CONTROL         "", 1101, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOCOLUMNHEADER | WS_BORDER | WS_TABSTOP, 0, 0, 134, 202
+  PUSHBUTTON      "Add...", 1102, 0, 208, 65, 14
+  PUSHBUTTON      "Group...", 1106, 69, 208, 65, 14
+  PUSHBUTTON      "Remove", 1103, 0, 226, 44, 14
+  PUSHBUTTON      "Up", 1104, 46, 226, 40, 14
+  PUSHBUTTON      "Down", 1105, 88, 226, 46, 14
 
-  LTEXT           "Name", -1, 150, 3, 56, 10
-  EDITTEXT        1110, 208, 1, 162, 13, ES_AUTOHSCROLL
-  LTEXT           "Target", -1, 150, 21, 56, 10
-  EDITTEXT        1111, 208, 19, 117, 13, ES_AUTOHSCROLL
-  PUSHBUTTON      "Browse...", 1112, 328, 18, 42, 14
-  LTEXT           "Arguments", -1, 150, 39, 56, 10
-  EDITTEXT        1113, 208, 37, 162, 13, ES_AUTOHSCROLL
-  LTEXT           "Start in", -1, 150, 57, 56, 10
-  EDITTEXT        1114, 208, 55, 117, 13, ES_AUTOHSCROLL
-  PUSHBUTTON      "Browse...", 1115, 328, 54, 42, 14
-  LTEXT           "Run", -1, 150, 75, 56, 10
-  COMBOBOX        1116, 208, 73, 76, 60, CBS_DROPDOWNLIST | WS_TABSTOP
-  PUSHBUTTON      "Open file location", 1122, 287, 72, 83, 14
-  AUTOCHECKBOX    "Run as administrator", 1117, 208, 91, 162, 12
-  LTEXT           "Icon", -1, 150, 113, 56, 10
-  CONTROL         "", 1118, "Static", SS_OWNERDRAW, 208, 109, 40, 40
-  PUSHBUTTON      "Change...", 1119, 255, 110, 72, 14
-  PUSHBUTTON      "Default icon", 1120, 255, 127, 72, 14
-  LTEXT           "When clicked", -1, 150, 159, 56, 10
-  COMBOBOX        1123, 208, 157, 162, 80, CBS_DROPDOWNLIST | WS_TABSTOP
-  LTEXT           "", 1121, 150, 176, 220, 40
+  LTEXT           "Name", -1, 144, 2, 54, 10
+  EDITTEXT        1110, 200, 0, 166, 13, ES_AUTOHSCROLL
+  LTEXT           "Target", -1, 144, 20, 54, 10
+  EDITTEXT        1111, 200, 18, 116, 13, ES_AUTOHSCROLL
+  PUSHBUTTON      "Browse...", 1112, 319, 18, 47, 14
+  LTEXT           "Arguments", -1, 144, 38, 54, 10
+  EDITTEXT        1113, 200, 36, 166, 13, ES_AUTOHSCROLL
+  LTEXT           "Start in", -1, 144, 56, 54, 10
+  EDITTEXT        1114, 200, 54, 116, 13, ES_AUTOHSCROLL
+  PUSHBUTTON      "Browse...", 1115, 319, 54, 47, 14
+  LTEXT           "Run", -1, 144, 74, 54, 10
+  COMBOBOX        1116, 200, 72, 76, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  PUSHBUTTON      "Open file location", 1122, 278, 72, 88, 14
+  AUTOCHECKBOX    "Run as administrator", 1117, 200, 91, 166, 12, WS_TABSTOP
+  LTEXT           "Icon", -1, 144, 113, 54, 10
+  CONTROL         "", 1118, "Static", SS_OWNERDRAW, 200, 111, 40, 40
+  PUSHBUTTON      "Change...", 1119, 248, 113, 76, 14
+  PUSHBUTTON      "Default icon", 1120, 248, 131, 76, 14
+  LTEXT           "When clicked", -1, 144, 163, 54, 10
+  COMBOBOX        1123, 200, 161, 166, 80, CBS_DROPDOWNLIST | WS_TABSTOP
+  LTEXT           "", 1121, 144, 184, 222, 40
 END
 
 // One item's properties (right-click an icon > Properties...). The same control numbers as the
@@ -96,179 +100,195 @@ EXSTYLE WS_EX_APPWINDOW
 CAPTION "Properties"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-  LTEXT           "Name", -1, 7, 9, 56, 10
-  EDITTEXT        1110, 65, 7, 164, 13, ES_AUTOHSCROLL
-  LTEXT           "Target", -1, 7, 27, 56, 10
-  EDITTEXT        1111, 65, 25, 119, 13, ES_AUTOHSCROLL
-  PUSHBUTTON      "Browse...", 1112, 187, 24, 42, 14
-  LTEXT           "Arguments", -1, 7, 45, 56, 10
-  EDITTEXT        1113, 65, 43, 164, 13, ES_AUTOHSCROLL
-  LTEXT           "Start in", -1, 7, 63, 56, 10
-  EDITTEXT        1114, 65, 61, 119, 13, ES_AUTOHSCROLL
-  PUSHBUTTON      "Browse...", 1115, 187, 60, 42, 14
-  LTEXT           "Run", -1, 7, 81, 56, 10
-  COMBOBOX        1116, 65, 79, 78, 60, CBS_DROPDOWNLIST | WS_TABSTOP
-  PUSHBUTTON      "Open file location", 1122, 146, 78, 83, 14
-  AUTOCHECKBOX    "Run as administrator", 1117, 65, 97, 164, 12
-  LTEXT           "Icon", -1, 7, 119, 56, 10
-  CONTROL         "", 1118, "Static", SS_OWNERDRAW, 65, 115, 40, 40
-  PUSHBUTTON      "Change...", 1119, 112, 116, 72, 14
-  PUSHBUTTON      "Default icon", 1120, 112, 133, 72, 14
-  LTEXT           "When clicked", -1, 7, 162, 56, 10
-  COMBOBOX        1123, 65, 160, 164, 80, CBS_DROPDOWNLIST | WS_TABSTOP
+  LTEXT           "Name", -1, 7, 9, 54, 10
+  EDITTEXT        1110, 63, 7, 166, 13, ES_AUTOHSCROLL
+  LTEXT           "Target", -1, 7, 27, 54, 10
+  EDITTEXT        1111, 63, 25, 116, 13, ES_AUTOHSCROLL
+  PUSHBUTTON      "Browse...", 1112, 182, 24, 47, 14
+  LTEXT           "Arguments", -1, 7, 45, 54, 10
+  EDITTEXT        1113, 63, 43, 166, 13, ES_AUTOHSCROLL
+  LTEXT           "Start in", -1, 7, 63, 54, 10
+  EDITTEXT        1114, 63, 61, 116, 13, ES_AUTOHSCROLL
+  PUSHBUTTON      "Browse...", 1115, 182, 60, 47, 14
+  LTEXT           "Run", -1, 7, 81, 54, 10
+  COMBOBOX        1116, 63, 79, 76, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  PUSHBUTTON      "Open file location", 1122, 141, 78, 88, 14
+  AUTOCHECKBOX    "Run as administrator", 1117, 63, 97, 166, 12
+  LTEXT           "Icon", -1, 7, 119, 54, 10
+  CONTROL         "", 1118, "Static", SS_OWNERDRAW, 63, 115, 40, 40
+  PUSHBUTTON      "Change...", 1119, 110, 116, 76, 14
+  PUSHBUTTON      "Default icon", 1120, 110, 133, 76, 14
+  LTEXT           "When clicked", -1, 7, 162, 54, 10
+  COMBOBOX        1123, 63, 160, 166, 80, CBS_DROPDOWNLIST | WS_TABSTOP
   LTEXT           "", 1121, 7, 178, 222, 10, SS_PATHELLIPSIS
   LTEXT           "Changes show on the dock as you make them.", 1002, 7, 192, 222, 18
-  PUSHBUTTON      "Revert", 1003, 126, 212, 50, 14
+  PUSHBUTTON      "Revert", 1003, 118, 212, 58, 14
   PUSHBUTTON      "Close", IDCANCEL, 179, 212, 50, 14
 END
 
-// Look: the dock's sizes and appearance, under headings (1098: drawn semibold). Sliders show
-// their value on the right (slider + 1).
-103 DIALOGEX 0, 0, 370, 246
+// Look: the dock's sizes, names, language and appearance, under headings (1098: drawn semibold).
+// Sliders show their value on the right (slider + 1).
+103 DIALOGEX 0, 0, 366, 240
 STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-  LTEXT           "Size", 1098, 0, 0, 300, 11
-  LTEXT           "Icon size", -1, 0, 16, 92, 10
-  CONTROL         "", 1301, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 13, 212, 16
-  LTEXT           "", 1302, 310, 16, 60, 10
-  LTEXT           "Zoom size", -1, 0, 34, 92, 10
-  CONTROL         "", 1303, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 31, 212, 16
-  LTEXT           "", 1304, 310, 34, 60, 10
-  LTEXT           "Spacing", -1, 0, 52, 92, 10
-  CONTROL         "", 1305, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 49, 212, 16
-  LTEXT           "", 1306, 310, 52, 60, 10
-  LTEXT           "Names", 1098, 0, 70, 300, 11
-  LTEXT           "Show names", -1, 0, 85, 92, 10
-  COMBOBOX        1307, 96, 83, 130, 60, CBS_DROPDOWNLIST | WS_TABSTOP
-  LTEXT           "Name size", -1, 0, 100, 92, 10
-  CONTROL         "", 1308, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 97, 212, 16
-  LTEXT           "", 1309, 310, 100, 60, 10
-  LTEXT           "Appearance", 1098, 0, 118, 300, 11
-  LTEXT           "Background opacity", -1, 0, 134, 92, 10
-  CONTROL         "", 1310, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 131, 212, 16
-  LTEXT           "", 1311, 310, 134, 60, 10
-  LTEXT           "Icon opacity", -1, 0, 152, 92, 10
-  CONTROL         "", 1312, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 149, 212, 16
-  LTEXT           "", 1313, 310, 152, 60, 10
-  LTEXT           "Style", -1, 0, 170, 92, 10
-  COMBOBOX        1315, 96, 168, 90, 60, CBS_DROPDOWNLIST | WS_TABSTOP
-  LTEXT           "Language", -1, 192, 170, 40, 10
-  COMBOBOX        1317, 236, 168, 134, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-  LTEXT           "Effects", 1098, 0, 188, 300, 11
-  LTEXT           "Hover glow", -1, 0, 204, 92, 10
-  COMBOBOX        1316, 96, 202, 130, 60, CBS_DROPDOWNLIST | WS_TABSTOP
-  LTEXT           "Launch effect", -1, 0, 222, 92, 10
-  COMBOBOX        1314, 96, 220, 130, 60, CBS_DROPDOWNLIST | WS_TABSTOP
-  LTEXT           "Sizes are saved when you let go of the slider. The icon you point at is always fully solid.", -1, 0, 236, 365, 10
+  LTEXT           "Size", 1098, 0, 0, 366, 11
+  LTEXT           "Icon size", -1, 0, 18, 98, 10
+  CONTROL         "", 1301, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 18, 220, 14
+  LTEXT           "", 1302, 320, 18, 46, 10
+  LTEXT           "Spacing", -1, 0, 36, 98, 10
+  CONTROL         "", 1305, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 36, 220, 14
+  LTEXT           "", 1306, 320, 36, 46, 10
+  LTEXT           "Names and language", 1098, 0, 60, 366, 11
+  LTEXT           "Show names", -1, 0, 78, 98, 10
+  COMBOBOX        1307, 100, 76, 210, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  LTEXT           "Name size", -1, 0, 96, 98, 10
+  CONTROL         "", 1308, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 96, 220, 14
+  LTEXT           "", 1309, 320, 96, 46, 10
+  LTEXT           "Language", -1, 0, 114, 98, 10
+  COMBOBOX        1317, 100, 112, 210, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+  LTEXT           "Appearance", 1098, 0, 138, 366, 11
+  LTEXT           "Style", -1, 0, 156, 98, 10
+  COMBOBOX        1315, 100, 154, 210, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  LTEXT           "Background opacity", -1, 0, 174, 98, 10
+  CONTROL         "", 1310, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 174, 220, 14
+  LTEXT           "", 1311, 320, 174, 46, 10
+  LTEXT           "Icon opacity", -1, 0, 192, 98, 10
+  CONTROL         "", 1312, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 192, 220, 14
+  LTEXT           "", 1313, 320, 192, 46, 10
+  LTEXT           "The icon you point at is always fully solid.", -1, 100, 207, 266, 10
 END
 
-// Behaviour: timings, double click, Lock icons, Start with Windows and the tray icon, under headings.
-104 DIALOGEX 0, 0, 370, 246
+// Effects: what an icon does when pointed at and clicked, and how fast the dock slides.
+113 DIALOGEX 0, 0, 366, 240
 STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-  LTEXT           "Timing", 1098, 0, 0, 300, 11
-  LTEXT           "Show after", -1, 0, 16, 92, 10
-  CONTROL         "", 1401, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 13, 212, 16
-  LTEXT           "", 1402, 310, 16, 60, 10
-  LTEXT           "Hide after", -1, 0, 34, 92, 10
-  CONTROL         "", 1403, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 31, 212, 16
-  LTEXT           "", 1404, 310, 34, 60, 10
-  LTEXT           "Slide in", -1, 0, 52, 92, 10
-  CONTROL         "", 1405, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 49, 212, 16
-  LTEXT           "", 1406, 310, 52, 60, 10
-  LTEXT           "Slide out", -1, 0, 70, 92, 10
-  CONTROL         "", 1407, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 67, 212, 16
-  LTEXT           "", 1408, 310, 70, 60, 10
-  LTEXT           "Zoom time", -1, 0, 88, 92, 10
-  CONTROL         "", 1409, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 94, 85, 212, 16
-  LTEXT           "", 1410, 310, 88, 60, 10
-  LTEXT           "Show after: how long the pointer rests at the screen's edge before the dock comes out. Hide after: how long it stays once the pointer leaves. Set 0 for no delay.", -1, 0, 104, 365, 20
-  LTEXT           "Clicking, editing and startup", 1098, 0, 130, 300, 11
-  AUTOCHECKBOX    "Open items with a double click", 1414, 96, 145, 200, 12
-  AUTOCHECKBOX    "Lock icons", 1411, 96, 160, 200, 12
-  LTEXT           "No moving, removing or adding icons by dragging. Hold Ctrl to move one anyway.", -1, 108, 173, 257, 20
-  AUTOCHECKBOX    "Start with Windows", 1412, 96, 194, 128, 12
-  AUTOCHECKBOX    "Icon in the system tray", 1415, 228, 194, 137, 12
-  LTEXT           "When you're not using it", 1098, 0, 213, 300, 11
-  LTEXT           "The dock", -1, 0, 230, 92, 10
-  COMBOBOX        1413, 96, 228, 160, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  LTEXT           "Pointing at an icon", 1098, 0, 0, 366, 11
+  LTEXT           "Hover zoom", -1, 0, 18, 98, 10
+  COMBOBOX        1318, 100, 16, 210, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  LTEXT           "Zoom size", -1, 0, 36, 98, 10
+  CONTROL         "", 1303, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 36, 220, 14
+  LTEXT           "", 1304, 320, 36, 46, 10
+  LTEXT           "Zoom time", -1, 0, 54, 98, 10
+  CONTROL         "", 1409, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 54, 220, 14
+  LTEXT           "", 1410, 320, 54, 46, 10
+  LTEXT           "Movement", -1, 0, 72, 98, 10
+  COMBOBOX        1319, 100, 70, 210, 90, CBS_DROPDOWNLIST | WS_TABSTOP
+  LTEXT           "Hover glow", -1, 0, 90, 98, 10
+  COMBOBOX        1316, 100, 88, 210, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  AUTOCHECKBOX    "Afterglow", 1320, 100, 106, 266, 12, WS_TABSTOP
+  LTEXT           "Opening an item", 1098, 0, 130, 366, 11
+  LTEXT           "Launch effect", -1, 0, 148, 98, 10
+  COMBOBOX        1314, 100, 146, 210, 150, CBS_DROPDOWNLIST | WS_TABSTOP
+  LTEXT           "Sliding in and out", 1098, 0, 172, 366, 11
+  LTEXT           "Slide in", -1, 0, 190, 98, 10
+  CONTROL         "", 1405, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 190, 220, 14
+  LTEXT           "", 1406, 320, 190, 46, 10
+  LTEXT           "Slide out", -1, 0, 208, 98, 10
+  CONTROL         "", 1407, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 208, 220, 14
+  LTEXT           "", 1408, 320, 208, 46, 10
 END
 
-// Screen: which screen the dock is on, what to know about its top edge, what happens when the
-// icons don't fit along it, a keyboard shortcut that brings the dock out, and how big a folder's
-// grid of what's inside is.
-112 DIALOGEX 0, 0, 370, 246
+// Behaviour: when the dock shows and hides, clicking and dragging, Start with Windows and the tray
+// icon, under headings.
+104 DIALOGEX 0, 0, 366, 240
 STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-  LTEXT           "Where the dock is", 1098, 0, 0, 300, 11
-  LTEXT           "Show the dock on", -1, 0, 17, 92, 10
-  COMBOBOX        2101, 96, 14, 220, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-  LTEXT           "Screen edge", -1, 0, 35, 92, 10
-  COMBOBOX        2106, 96, 32, 90, 60, CBS_DROPDOWNLIST | WS_TABSTOP
-  PUSHBUTTON      "Taskbar settings...", 2107, 192, 31, 90, 14
-  LTEXT           "", 2102, 96, 50, 269, 30
-  LTEXT           "When the icons don't fit", 1098, 0, 86, 300, 11
-  LTEXT           "The icons", -1, 0, 103, 92, 10
-  COMBOBOX        2108, 96, 100, 200, 60, CBS_DROPDOWNLIST | WS_TABSTOP
-  LTEXT           "Scrolling: the arrows at the ends of the dock move along, and so does the mouse wheel.", -1, 96, 117, 269, 20
-  LTEXT           "Keyboard shortcut", 1098, 0, 140, 300, 11
-  LTEXT           "Show the dock with", -1, 0, 156, 92, 10
-  CONTROL         "", 2103, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 96, 154, 140, 12
-  PUSHBUTTON      "Clear", 2104, 242, 153, 50, 14
-  LTEXT           "", 2105, 96, 169, 269, 20
-  LTEXT           "Press the shortcut again, or Esc, to send the dock back. A shortcut needs Ctrl or Alt, so nothing you type is caught by mistake.", -1, 0, 189, 365, 20
-  LTEXT           "Folders that show what's inside", 1098, 0, 214, 300, 11
-  LTEXT           "Columns", -1, 0, 231, 92, 10
-  COMBOBOX        2109, 96, 229, 40, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-  LTEXT           "Rows", -1, 146, 231, 50, 10
-  COMBOBOX        2110, 200, 229, 40, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+  LTEXT           "Showing and hiding", 1098, 0, 0, 366, 11
+  LTEXT           "When you're not using it", -1, 0, 18, 98, 10
+  COMBOBOX        1413, 100, 16, 210, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  LTEXT           "Show after", -1, 0, 36, 98, 10
+  CONTROL         "", 1401, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 36, 220, 14
+  LTEXT           "", 1402, 320, 36, 46, 10
+  LTEXT           "Hide after", -1, 0, 54, 98, 10
+  CONTROL         "", 1403, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 95, 54, 220, 14
+  LTEXT           "", 1404, 320, 54, 46, 10
+  LTEXT           "Show after: how long the pointer rests at the screen's edge before the dock comes out. Hide after: how long it stays once the pointer leaves. Set 0 for no delay.", 1417, 0, 71, 366, 30
+  LTEXT           "Clicking and dragging", 1098, 0, 113, 366, 11
+  AUTOCHECKBOX    "Open items with a double click", 1414, 0, 129, 366, 12, WS_TABSTOP
+  AUTOCHECKBOX    "Lock icons", 1411, 0, 145, 366, 12, WS_TABSTOP
+  LTEXT           "No moving, removing or adding icons by dragging. Hold Ctrl to move one anyway.", 1416, 12, 158, 354, 20
+  LTEXT           "Windows", 1098, 0, 190, 366, 11
+  AUTOCHECKBOX    "Start with Windows", 1412, 0, 206, 366, 12, WS_TABSTOP
+  AUTOCHECKBOX    "Icon in the system tray", 1415, 0, 222, 366, 12, WS_TABSTOP
+END
+
+// Screen: which screen and edge the dock is on and what to know about it there, how many icons show
+// at a time (and what happens when they don't fit), a keyboard shortcut that brings the dock out,
+// and how big a folder's grid of what's inside is.
+112 DIALOGEX 0, 0, 366, 240
+STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+  LTEXT           "Where the dock is", 1098, 0, 0, 366, 11
+  LTEXT           "Show the dock on", -1, 0, 18, 98, 10
+  COMBOBOX        2101, 100, 16, 210, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+  LTEXT           "Screen edge", -1, 0, 36, 98, 10
+  COMBOBOX        2106, 100, 34, 94, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  PUSHBUTTON      "Taskbar settings...", 2107, 200, 34, 110, 14
+  LTEXT           "", 2102, 0, 51, 366, 30
+  LTEXT           "Length of the dock", 1098, 0, 90, 366, 11
+  LTEXT           "Icons at a time", -1, 0, 108, 98, 10
+  COMBOBOX        2111, 100, 106, 94, 160, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+  AUTOCHECKBOX    "Drag the dock's ends to change it", 2112, 200, 107, 166, 12, WS_TABSTOP
+  LTEXT           "When they don't fit", -1, 0, 126, 98, 10
+  COMBOBOX        2108, 100, 124, 210, 60, CBS_DROPDOWNLIST | WS_TABSTOP
+  LTEXT           "Keyboard shortcut", 1098, 0, 150, 366, 11
+  LTEXT           "Show the dock with", -1, 0, 168, 98, 10
+  CONTROL         "", 2103, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 100, 167, 150, 12
+  PUSHBUTTON      "Clear", 2104, 254, 166, 56, 14
+  LTEXT           "", 2105, 0, 184, 366, 20
+  LTEXT           "Folders that show what's inside", 1098, 0, 206, 366, 11
+  LTEXT           "Columns and rows", -1, 0, 224, 98, 10
+  COMBOBOX        2109, 100, 222, 40, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+  CTEXT           "", 2113, 142, 224, 12, 10
+  COMBOBOX        2110, 156, 222, 40, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
 END
 
 // Recently removed: the last 20 items taken off the dock; put one back, or forget them.
-105 DIALOGEX 0, 0, 370, 246
+105 DIALOGEX 0, 0, 366, 240
 STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-  LTEXT           "Items you removed, newest first (the last 20). Put one back and it returns where it was, in its group if it was in one.", -1, 0, 0, 365, 20
-  CONTROL         "", 1501, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 0, 24, 370, 198
-  PUSHBUTTON      "Put back", 1502, 0, 228, 70, 14
-  PUSHBUTTON      "Forget", 1503, 74, 228, 60, 14
-  PUSHBUTTON      "Clear the list", 1504, 138, 228, 70, 14
+  LTEXT           "Items you removed, newest first (the last 20). Put one back and it returns where it was, in its group if it was in one.", -1, 0, 0, 366, 20
+  CONTROL         "", 1501, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 0, 26, 366, 192
+  PUSHBUTTON      "Put back", 1502, 0, 226, 70, 14
+  PUSHBUTTON      "Forget", 1503, 74, 226, 60, 14
+  PUSHBUTTON      "Clear the list", 1504, 138, 226, 76, 14
 END
 
 // Versions: dock.toml's backups, to look back at and restore.
-106 DIALOGEX 0, 0, 370, 246
+106 DIALOGEX 0, 0, 366, 240
 STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-  LTEXT           "Your dock is saved automatically before changes (the last 20, at most one a minute) and once a day (the last 7). Snapshots are kept until you delete them from the backups folder. Before restoring, your current dock is saved as a snapshot.", -1, 0, 0, 365, 28
-  CONTROL         "", 1601, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 0, 30, 370, 192
-  PUSHBUTTON      "Restore", 1602, 0, 228, 70, 14
-  PUSHBUTTON      "Save a snapshot", 1603, 74, 228, 90, 14
-  PUSHBUTTON      "Open backups folder", 1604, 168, 228, 110, 14
+  LTEXT           "Your dock is saved automatically before changes (the last 20, at most one a minute) and once a day (the last 7). Snapshots are kept until you delete them from the backups folder. Before restoring, your current dock is saved as a snapshot.", -1, 0, 0, 366, 30
+  CONTROL         "", 1601, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 0, 36, 366, 182
+  PUSHBUTTON      "Restore", 1602, 0, 226, 70, 14
+  PUSHBUTTON      "Save a snapshot", 1603, 74, 226, 90, 14
+  PUSHBUTTON      "Open backups folder", 1604, 168, 226, 110, 14
 END
 
 // Files: where the dock keeps its things.
-107 DIALOGEX 0, 0, 370, 246
+107 DIALOGEX 0, 0, 366, 240
 STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-  LTEXT           "Dock folder", -1, 0, 4, 80, 10
-  EDITTEXT        1701, 84, 2, 286, 13, ES_AUTOHSCROLL | ES_READONLY
-  LTEXT           "", 1702, 84, 20, 286, 20
-  PUSHBUTTON      "Open dock folder", 1703, 84, 42, 92, 14
-  PUSHBUTTON      "Edit dock.toml", 1704, 180, 42, 92, 14
-  PUSHBUTTON      "Reload the dock", 1705, 276, 42, 92, 14
-  PUSHBUTTON      "Clear icon cache", 1706, 84, 62, 92, 14
-  LTEXT           "The dock remakes icons as it needs them.", -1, 180, 65, 188, 10
-  LTEXT           "Move your dock", 1098, 0, 96, 300, 11
-  LTEXT           "Save a copy of your dock's items and settings, to keep or to use on another PC, and load one back in (your dock as it is now is kept in Versions first). Coming from RocketDock? Bring its icons and settings over.", -1, 0, 111, 365, 28
-  PUSHBUTTON      "Save a copy...", 1707, 0, 142, 96, 14
-  PUSHBUTTON      "Load a copy...", 1708, 100, 142, 96, 14
-  PUSHBUTTON      "Import from RocketDock...", 1709, 200, 142, 120, 14
+  LTEXT           "Dock folder", 1098, 0, 0, 366, 11
+  EDITTEXT        1701, 0, 16, 366, 13, ES_AUTOHSCROLL | ES_READONLY
+  LTEXT           "", 1702, 0, 34, 366, 20
+  PUSHBUTTON      "Open dock folder", 1703, 0, 56, 96, 14
+  PUSHBUTTON      "Edit dock.toml", 1704, 100, 56, 96, 14
+  PUSHBUTTON      "Reload the dock", 1705, 200, 56, 96, 14
+  PUSHBUTTON      "Clear icon cache", 1706, 0, 74, 96, 14
+  LTEXT           "The dock remakes icons as it needs them.", -1, 100, 76, 266, 10
+  LTEXT           "Move your dock", 1098, 0, 100, 366, 11
+  LTEXT           "Save a copy of your dock's items and settings, to keep or to use on another PC, and load one back in (your dock as it is now is kept in Versions first). Coming from RocketDock? Bring its icons and settings over.", 1710, 0, 116, 366, 30
+  PUSHBUTTON      "Save a copy...", 1707, 0, 152, 96, 14
+  PUSHBUTTON      "Load a copy...", 1708, 100, 152, 96, 14
+  PUSHBUTTON      "Import from RocketDock...", 1709, 200, 152, 120, 14
 END
 
 // The icon picker: a grid of icons (your icons folder, the program's, Windows'), with a search.
@@ -285,33 +305,33 @@ BEGIN
   CONTROL         "", 1803, "SysListView32", LVS_ICON | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_AUTOARRANGE | WS_BORDER | WS_TABSTOP, 7, 26, 386, 188
   LTEXT           "", 1806, 7, 219, 386, 10, SS_ENDELLIPSIS
   PUSHBUTTON      "Browse...", 1804, 7, 239, 60, 14
-  PUSHBUTTON      "Default icon", 1805, 71, 239, 72, 14
+  PUSHBUTTON      "Default icon", 1805, 71, 239, 76, 14
   DEFPUSHBUTTON   "Use this icon", IDOK, 263, 239, 77, 14
   PUSHBUTTON      "Cancel", IDCANCEL, 343, 239, 50, 14
 END
 
 // About: the version, what the dock is using right now, and its log.
-109 DIALOGEX 0, 0, 370, 246
+109 DIALOGEX 0, 0, 366, 240
 STYLE DS_SHELLFONT | DS_CONTROL | WS_CHILD | WS_CLIPSIBLINGS
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-  CONTROL         "", 1901, "Static", SS_ICON | SS_REALSIZEIMAGE, 0, 2, 32, 32
-  LTEXT           "Desktop Dock", 1902, 44, 4, 300, 14
-  LTEXT           "", 1903, 44, 20, 300, 10
-  LTEXT           "A lightweight, productivity-focused dock for your desktop.", -1, 0, 44, 365, 10
-  LTEXT           "Inspired by the original RocketDock and its creators at Punk Labs", 1907, 0, 56, 300, 10
-  LTEXT           "", 1908, 300, 56, 12, 10
-  LTEXT           "Memory", 1098, 0, 74, 300, 11
-  LTEXT           "", 1904, 0, 89, 365, 28
-  LTEXT           "Log", 1098, 0, 124, 300, 11
-  LTEXT           "What the dock did, and anything that went wrong, is written to its log (the last 512 KB are kept).", -1, 0, 139, 365, 12
-  PUSHBUTTON      "Open the log", 1906, 0, 155, 70, 14
-  LTEXT           "Updates", 1098, 0, 178, 300, 11
-  AUTOCHECKBOX    "Check for a new version once a day", 1909, 0, 193, 220, 12
-  PUSHBUTTON      "Check now", 1910, 0, 210, 70, 14
-  PUSHBUTTON      "Update now", 1911, 76, 210, 70, 14
-  PUSHBUTTON      "What's new", 1912, 152, 210, 70, 14
-  LTEXT           "", 1913, 0, 228, 365, 18
+  CONTROL         "", 1901, "Static", SS_ICON | SS_REALSIZEIMAGE, 0, 0, 32, 32
+  LTEXT           "Desktop Dock", 1902, 44, 2, 300, 14
+  LTEXT           "", 1903, 44, 18, 300, 10
+  LTEXT           "A lightweight, productivity-focused dock for your desktop.", -1, 0, 40, 366, 10
+  LTEXT           "Inspired by the original RocketDock and its creators at Punk Labs", 1907, 0, 51, 300, 10
+  LTEXT           "", 1908, 300, 51, 12, 10
+  LTEXT           "Updates", 1098, 0, 72, 366, 11
+  AUTOCHECKBOX    "Check for a new version once a day", 1909, 0, 87, 366, 12, WS_TABSTOP
+  PUSHBUTTON      "Check now", 1910, 0, 103, 80, 14
+  PUSHBUTTON      "Update now", 1911, 84, 103, 76, 14
+  PUSHBUTTON      "What's new", 1912, 164, 103, 70, 14
+  LTEXT           "", 1913, 0, 121, 366, 20
+  LTEXT           "Memory", 1098, 0, 149, 366, 11
+  LTEXT           "", 1904, 0, 164, 366, 20
+  LTEXT           "Log", 1098, 0, 196, 366, 11
+  LTEXT           "What the dock did, and anything that went wrong, is written to its log (the last 512 KB are kept).", -1, 0, 211, 366, 10
+  PUSHBUTTON      "Open the log", 1906, 0, 225, 74, 14
 END
 
 // Setup: shown when the exe runs from anywhere but its install folder (src/setup.rs). The

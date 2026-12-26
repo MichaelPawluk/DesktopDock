@@ -9,6 +9,7 @@ mod config;
 mod dock;
 mod drop;
 mod edit;
+mod effects;
 mod folder;
 mod heal;
 mod home;
@@ -27,6 +28,7 @@ mod places;
 mod popup;
 mod removed;
 mod render;
+mod resize;
 mod settings;
 mod setup;
 mod skin;
@@ -237,28 +239,20 @@ fn main() {
         }
     }
     if bench {
-        let config = config::load(&path).unwrap_or_else(|message| fatal(&message)).config;
-        match dock::bench(config, home) {
-            Ok(result) => log_info!("{result}"),
-            Err(e) => log_error!("bench failed: {e}"),
-        }
-        return;
+        // Every frame timed goes beside the log, for comparing two builds.
+        let kept = home.logs().join("bench.csv");
+        let result = tool_config(&path).and_then(|config| dock::bench(config, home).map_err(|e| e.to_string())).and_then(|bench| {
+            log_info!("{}", bench.report);
+            std::fs::write(&kept, &bench.frames).map_err(|e| format!("couldn't write {}: {e}", kept.display()))?;
+            if bench.failed > 0 { Err(format!("{} frames couldn't be drawn or shown", bench.failed)) } else { Ok(()) }
+        });
+        end_tool("bench", result);
     }
     if let Some(rounds) = hover_churn {
-        let config = config::load(&path).unwrap_or_else(|message| fatal(&message)).config;
-        match dock::hover_churn(config, home, rounds) {
-            Ok(result) => log_info!("{result}"),
-            Err(e) => log_error!("hover churn failed: {e}"),
-        }
-        return;
+        end_tool("hover churn", tool_config(&path).and_then(|config| dock::hover_churn(config, home, rounds).map_err(|e| e.to_string())).map(|result| log_info!("{result}")));
     }
     if let Some(rounds) = churn {
-        let config = config::load(&path).unwrap_or_else(|message| fatal(&message)).config;
-        match dock::churn(config, home, rounds) {
-            Ok(result) => log_info!("{result}"),
-            Err(e) => log_error!("churn failed: {e}"),
-        }
-        return;
+        end_tool("churn", tool_config(&path).and_then(|config| dock::churn(config, home, rounds).map_err(|e| e.to_string())).map(|result| log_info!("{result}")));
     }
     if let Some(dir) = snapshot_dir {
         let config = config::load(&path).unwrap_or_else(|message| fatal(&message)).config;
@@ -289,6 +283,20 @@ fn main() {
         fatal(&tr!("Desktop Dock stopped: {why}", why = e));
     }
     log_info!("exited normally");
+}
+
+/// The dock a measuring tool works on (a file it can't read ends the tool; no message box, as
+/// scripts run it).
+fn tool_config(path: &std::path::Path) -> Result<config::Config, String> {
+    config::load(path).map(|loaded| loaded.config)
+}
+
+/// Ends a measuring tool: exit code 1, and why in the log, when it couldn't do what it's for.
+fn end_tool(name: &str, result: Result<(), String>) -> ! {
+    if let Err(why) = &result {
+        log_error!("{name} failed: {why}");
+    }
+    std::process::exit(result.is_err() as i32)
 }
 
 /// Replaces dock.toml with your RocketDock setup (after a pinned backup of the current file).

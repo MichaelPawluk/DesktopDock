@@ -36,6 +36,11 @@ pub struct DockSettings {
     /// How solid icons are, in percent; the one under the pointer becomes fully solid.
     pub icon_opacity: u32,
     pub launch_effect: LaunchEffect,
+    /// How icons grow under the pointer: only the one pointed at (the default), or those beside it
+    /// too, the dock making room for them or not.
+    pub hover_zoom: HoverZoom,
+    /// How the icon pointed at moves, once: not at all (the default), or one of these.
+    pub hover_move: HoverMove,
     /// Icons can't be dragged around or off the dock (right-click → Lock icons).
     pub locked: bool,
     /// An item opens with a double click, not one click (Dock settings > Behaviour). A group
@@ -49,6 +54,8 @@ pub struct DockSettings {
     /// A soft glow behind the icon under the pointer: none (the default), Windows' accent
     /// colour, or each icon's own main colour.
     pub hover_glow: HoverGlow,
+    /// The hover glow stays a moment after the pointer has moved on.
+    pub afterglow: bool,
     /// Which screen the dock is on: "main" (Windows' main screen, the default) or a screen's id
     /// (Settings > Screen sets it). A screen that isn't plugged in gives the main one.
     pub monitor: String,
@@ -72,6 +79,12 @@ pub struct DockSettings {
     /// When the icons at their size don't fit along the screen (Settings > Screen): they shrink
     /// until they do (the default), or keep their size and scroll, with arrows at the dock's ends.
     pub overflow: Overflow,
+    /// How many icons show at a time (Settings > Screen, or an end of the dock dragged): 0 (the
+    /// default) for as many as fit. With a number, the dock is only that long: the icons keep
+    /// their size and scroll, as with `overflow = "scroll"`.
+    pub icons_at_a_time: u32,
+    /// The dock's ends can be dragged to change that (Settings > Screen). On unless turned off.
+    pub drag_to_resize: bool,
     /// A folder showing what's inside (Dock settings > Screen): at most this many across, and
     /// this many rows in sight before it scrolls ("without scrolling": as many as fit those).
     pub folder_columns: u32,
@@ -162,11 +175,14 @@ impl Default for DockSettings {
             background_opacity: 100,
             icon_opacity: 100,
             launch_effect: LaunchEffect::Bounce,
+            hover_zoom: HoverZoom::One,
+            hover_move: HoverMove::None,
             locked: false,
             double_click: false,
             look: DockLook::Light,
             style: DockStyle::Classic,
             hover_glow: HoverGlow::None,
+            afterglow: false,
             monitor: "main".into(),
             hotkey: String::new(),
             check_updates: false,
@@ -175,12 +191,17 @@ impl Default for DockSettings {
             stay_out: StayOut::BehindWindows,
             edge: Edge::Top,
             overflow: Overflow::Shrink,
+            icons_at_a_time: 0,
+            drag_to_resize: true,
             folder_columns: 4,
             folder_rows: 5,
             language: "auto".into(),
         }
     }
 }
+
+/// The fewest and most icons that can be asked for at a time (`icons_at_a_time`; 0 is as many as fit).
+pub const ICONS_AT_A_TIME: (u32, u32) = (3, 99);
 
 /// The least and most a folder's grid can be across or down (`folder_columns`, `folder_rows`).
 pub const FOLDER_GRID: (u32, u32) = (2, 8);
@@ -249,19 +270,78 @@ fn choice<T: Copy>(key: &str, word: Option<&str>, names: &[(&str, T)], default: 
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// What a clicked icon does (see `effects::Move` for the movements).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LaunchEffect {
     #[default]
     Bounce,
     None,
     /// The clicked icon glows up for a moment (in the hover glow's colour).
     Glow,
+    Jump,
+    Rock,
+    Swing,
+    Squish,
+    Spin,
+    Flip,
+    /// A copy of it grows and fades.
+    Zoom,
+}
+
+impl LaunchEffect {
+    pub const NAMES: &[(&str, LaunchEffect)] = &[
+        ("bounce", LaunchEffect::Bounce),
+        ("none", LaunchEffect::None),
+        ("glow", LaunchEffect::Glow),
+        ("jump", LaunchEffect::Jump),
+        ("rock", LaunchEffect::Rock),
+        ("swing", LaunchEffect::Swing),
+        ("squish", LaunchEffect::Squish),
+        ("spin", LaunchEffect::Spin),
+        ("flip", LaunchEffect::Flip),
+        ("zoom", LaunchEffect::Zoom),
+    ];
+}
+
+/// The word a choice is written as in the file.
+pub fn word<T: Copy + PartialEq>(names: &[(&'static str, T)], value: T) -> &'static str {
+    names.iter().find(|(_, choice)| *choice == value).map_or("", |(word, _)| word)
+}
+
+/// How the icons under and beside the pointer grow (to `zoom_size`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HoverZoom {
+    /// Only the one pointed at.
+    #[default]
+    One,
+    /// Those beside it too, less and less, and the dock grows longer to make room for them.
+    Magnify,
+    /// Those beside it too, but the dock stays as long as it is: they overlap.
+    Flat,
+}
+
+impl HoverZoom {
+    pub const NAMES: &[(&str, HoverZoom)] = &[("one", HoverZoom::One), ("magnify", HoverZoom::Magnify), ("flat", HoverZoom::Flat)];
+}
+
+/// How the icon pointed at moves, once (see `effects::Move`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HoverMove {
+    #[default]
+    None,
+    Jump,
+    Rock,
+    Swing,
+    Squish,
+}
+
+impl HoverMove {
+    pub const NAMES: &[(&str, HoverMove)] =
+        &[("none", HoverMove::None), ("jump", HoverMove::Jump), ("rock", HoverMove::Rock), ("swing", HoverMove::Swing), ("squish", HoverMove::Squish)];
 }
 
 /// The glow behind the icon under the pointer.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HoverGlow {
     #[default]
     None,
@@ -269,6 +349,10 @@ pub enum HoverGlow {
     Accent,
     /// Each icon's own main colour.
     Icon,
+}
+
+impl HoverGlow {
+    pub const NAMES: &[(&str, HoverGlow)] = &[("none", HoverGlow::None), ("accent", HoverGlow::Accent), ("icon", HoverGlow::Icon)];
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -396,12 +480,15 @@ struct RawDock {
     label_size: Option<f32>,
     background_opacity: Option<u32>,
     icon_opacity: Option<u32>,
-    launch_effect: Option<LaunchEffect>,
+    launch_effect: Option<String>,
+    hover_zoom: Option<String>,
+    hover_move: Option<String>,
     locked: Option<bool>,
     double_click: Option<bool>,
     look: Option<String>,
     style: Option<String>,
-    hover_glow: Option<HoverGlow>,
+    hover_glow: Option<String>,
+    afterglow: Option<bool>,
     monitor: Option<String>,
     hotkey: Option<String>,
     check_updates: Option<bool>,
@@ -410,6 +497,8 @@ struct RawDock {
     stay_out: Option<String>,
     edge: Option<String>,
     overflow: Option<String>,
+    icons_at_a_time: Option<u32>,
+    drag_to_resize: Option<bool>,
     folder_columns: Option<u32>,
     folder_rows: Option<u32>,
     language: Option<String>,
@@ -421,8 +510,8 @@ const ROOT_KEYS: &[&str] = &["version", "dock", "item"];
 pub(crate) const DOCK_KEYS: &[&str] = &[
     "icon_size", "zoom_size", "zoom_ms", "spacing", "popup_delay_ms", "hide_delay_ms",
     "slide_in_ms", "slide_out_ms", "show_labels", "always_show_labels", "label_size", "background_opacity", "icon_opacity",
-    "launch_effect", "locked", "double_click", "look", "style", "hover_glow", "monitor", "hotkey", "check_updates", "tray_icon", "auto_hide", "stay_out",
-    "edge", "overflow", "folder_columns", "folder_rows", "language", "hover_scale",
+    "launch_effect", "hover_zoom", "hover_move", "locked", "double_click", "look", "style", "hover_glow", "afterglow", "monitor", "hotkey", "check_updates", "tray_icon", "auto_hide", "stay_out",
+    "edge", "overflow", "icons_at_a_time", "drag_to_resize", "folder_columns", "folder_rows", "language", "hover_scale",
 ];
 pub(crate) const ITEM_KEYS: &[&str] = &[
     "kind", "name", "target", "app_id", "args", "start_in", "icon", "run", "admin", "view", "items", "separator",
@@ -490,6 +579,10 @@ pub fn parse(text: &str) -> Result<Parsed, String> {
     let label_size = clamp("label_size", r.label_size.unwrap_or(d.label_size), d.label_size, 8.0, 24.0);
     let background_opacity = clamp("background_opacity", r.background_opacity.unwrap_or(d.background_opacity) as f32, 100.0, 0.0, 100.0) as u32;
     let icon_opacity = clamp("icon_opacity", r.icon_opacity.unwrap_or(d.icon_opacity) as f32, 100.0, 10.0, 100.0) as u32;
+    let icons_at_a_time = match r.icons_at_a_time.unwrap_or(d.icons_at_a_time) {
+        0 => 0, // as many as fit
+        n => clamp("icons_at_a_time", n as f32, d.icons_at_a_time as f32, ICONS_AT_A_TIME.0 as f32, ICONS_AT_A_TIME.1 as f32) as u32,
+    };
     let (least, most) = (FOLDER_GRID.0 as f32, FOLDER_GRID.1 as f32);
     let folder_columns = clamp("folder_columns", r.folder_columns.unwrap_or(d.folder_columns) as f32, d.folder_columns as f32, least, most) as u32;
     let folder_rows = clamp("folder_rows", r.folder_rows.unwrap_or(d.folder_rows) as f32, d.folder_rows as f32, least, most) as u32;
@@ -514,12 +607,15 @@ pub fn parse(text: &str) -> Result<Parsed, String> {
         label_size,
         background_opacity,
         icon_opacity,
-        launch_effect: r.launch_effect.unwrap_or(d.launch_effect),
+        launch_effect: choice("launch_effect", r.launch_effect.as_deref(), LaunchEffect::NAMES, d.launch_effect, &mut warnings),
+        hover_zoom: choice("hover_zoom", r.hover_zoom.as_deref(), HoverZoom::NAMES, d.hover_zoom, &mut warnings),
+        hover_move: choice("hover_move", r.hover_move.as_deref(), HoverMove::NAMES, d.hover_move, &mut warnings),
         locked: r.locked.unwrap_or(d.locked),
         double_click: r.double_click.unwrap_or(d.double_click),
         look: choice("look", r.look.as_deref(), DockLook::NAMES, d.look, &mut warnings),
         style: choice("style", r.style.as_deref(), DockStyle::NAMES, d.style, &mut warnings),
-        hover_glow: r.hover_glow.unwrap_or(d.hover_glow),
+        hover_glow: choice("hover_glow", r.hover_glow.as_deref(), HoverGlow::NAMES, d.hover_glow, &mut warnings),
+        afterglow: r.afterglow.unwrap_or(d.afterglow),
         monitor: r.monitor.clone().filter(|m| !m.trim().is_empty()).unwrap_or(d.monitor),
         hotkey: match r.hotkey.as_deref().map(crate::hotkey::parse) {
             Some(Ok(Some(hotkey))) => crate::hotkey::format(hotkey),
@@ -535,6 +631,8 @@ pub fn parse(text: &str) -> Result<Parsed, String> {
         stay_out: choice("stay_out", r.stay_out.as_deref(), StayOut::NAMES, d.stay_out, &mut warnings),
         edge: choice("edge", r.edge.as_deref(), Edge::NAMES, d.edge, &mut warnings),
         overflow: choice("overflow", r.overflow.as_deref(), Overflow::NAMES, d.overflow, &mut warnings),
+        icons_at_a_time,
+        drag_to_resize: r.drag_to_resize.unwrap_or(d.drag_to_resize),
         folder_columns,
         folder_rows,
         language: match r.language.as_deref().map(str::trim) {
@@ -770,6 +868,30 @@ target = 'C:\Discord\Update.exe'
     }
 
     #[test]
+    fn as_many_icons_as_fit_show_unless_a_number_is_chosen() {
+        let dock = |lines: &str| ok(&format!("version = 1\n[dock]\n{lines}"));
+        assert_eq!(ok("").config.dock.icons_at_a_time, 0, "as always: as many as fit");
+        for n in [0, 3, 10, 99] {
+            let parsed = dock(&format!("icons_at_a_time = {n}"));
+            assert_eq!(parsed.config.dock.icons_at_a_time, n);
+            assert!(parsed.warnings.is_empty(), "{n}: {:?}", parsed.warnings);
+        }
+        for (asked, given) in [(1, 3), (2, 3), (500, 99)] {
+            let parsed = dock(&format!("icons_at_a_time = {asked}"));
+            assert_eq!(parsed.config.dock.icons_at_a_time, given, "kept within 3 to 99");
+            assert!(parsed.warnings.iter().any(|w| w.contains("icons_at_a_time")), "{:?}", parsed.warnings);
+        }
+    }
+
+    #[test]
+    fn the_docks_ends_can_be_dragged_unless_turned_off() {
+        assert!(ok("").config.dock.drag_to_resize, "a new dock's can");
+        let off = ok("version = 1\n[dock]\ndrag_to_resize = false");
+        assert!(!off.config.dock.drag_to_resize);
+        assert!(off.warnings.is_empty(), "a known setting: {:?}", off.warnings);
+    }
+
+    #[test]
     fn the_tray_icon_is_there_unless_turned_off() {
         assert!(ok("").config.dock.tray_icon, "a new dock has it");
         assert!(!ok("version = 1\n[dock]\ntray_icon = false").config.dock.tray_icon);
@@ -792,6 +914,33 @@ target = 'C:\Discord\Update.exe'
         assert_eq!(dock.launch_effect, LaunchEffect::Glow);
         assert_eq!(ok("version = 1\n[dock]\nhover_glow = \"accent\"").config.dock.hover_glow, HoverGlow::Accent);
         assert!(ok("version = 1\n[dock]\nhover_glow = \"accent\"").warnings.is_empty(), "a known setting");
+    }
+
+    #[test]
+    fn the_effects_are_calm_unless_chosen_and_an_unknown_one_is_only_a_warning() {
+        let dock = ok("").config.dock;
+        assert_eq!((dock.hover_zoom, dock.hover_move, dock.afterglow), (HoverZoom::One, HoverMove::None, false));
+        let of = |line: &str| ok(&format!("version = 1\n[dock]\n{line}"));
+        for (word, effect) in LaunchEffect::NAMES {
+            let parsed = of(&format!("launch_effect = \"{word}\""));
+            assert_eq!((parsed.config.dock.launch_effect, parsed.warnings.len()), (*effect, 0), "{word}");
+        }
+        for (word, zoom) in HoverZoom::NAMES {
+            let parsed = of(&format!("hover_zoom = \"{word}\""));
+            assert_eq!((parsed.config.dock.hover_zoom, parsed.warnings.len()), (*zoom, 0), "{word}");
+        }
+        for (word, movement) in HoverMove::NAMES {
+            let parsed = of(&format!("hover_move = \"{word}\""));
+            assert_eq!((parsed.config.dock.hover_move, parsed.warnings.len()), (*movement, 0), "{word}");
+        }
+        assert!(of("afterglow = true").config.dock.afterglow);
+        // A choice from a newer version, or a typo: the file still loads.
+        for line in ["launch_effect = \"explode\"", "hover_zoom = \"huge\"", "hover_move = \"spin\"", "hover_glow = \"rainbow\""] {
+            let parsed = of(line);
+            assert_eq!(parsed.warnings.len(), 1, "{line}: {:?}", parsed.warnings);
+            let dock = parsed.config.dock;
+            assert_eq!((dock.launch_effect, dock.hover_zoom, dock.hover_move, dock.hover_glow), (LaunchEffect::Bounce, HoverZoom::One, HoverMove::None, HoverGlow::None), "{line}");
+        }
     }
 
     #[test]

@@ -212,6 +212,30 @@ pub fn place_after_text(text: HWND, follower: HWND) {
     }
 }
 
+/// How tall a text control's words are at `width` pixels, wrapped as Windows wraps them, and how
+/// many lines that is (none when it has no words).
+pub fn text_height(control: HWND, width: i32) -> (i32, i32) {
+    use windows::Win32::Graphics::Gdi::{DT_CALCRECT, DT_EXPANDTABS, DT_WORDBREAK, GetTextMetricsW, TEXTMETRICW};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    unsafe {
+        let mut words = vec![0u16; GetWindowTextLengthW(control).max(0) as usize + 1];
+        let len = GetWindowTextW(control, &mut words).max(0) as usize;
+        if len == 0 {
+            return (0, 0);
+        }
+        let dc = GetDC(Some(control));
+        let font = HFONT(SendMessageW(control, WM_GETFONT, None, None).0 as *mut core::ffi::c_void);
+        let old = SelectObject(dc, font.into());
+        let mut line = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut line);
+        let mut rect = RECT { right: width, ..Default::default() };
+        DrawTextW(dc, &mut words[..len], &mut rect, DT_CALCRECT | DT_WORDBREAK | DT_EXPANDTABS);
+        SelectObject(dc, old);
+        ReleaseDC(Some(control), dc);
+        (rect.bottom, (rect.bottom + line.tmHeight / 2) / line.tmHeight.max(1))
+    }
+}
+
 /// A row's height in the section list, in pixels.
 pub fn row_height(hwnd: HWND) -> u32 {
     34 * unsafe { GetDpiForWindow(hwnd) }.max(96) / 96
@@ -403,6 +427,11 @@ unsafe fn theme_control(control: HWND, dark: bool) {
                 style(header, w!("DarkMode_ItemsView"));
             }
         },
+        // Windows' usual style in both looks, but given again: a slider draws its background from a
+        // picture it keeps, and makes a new one only when it's told its style changed.
+        "msctls_trackbar32" => {
+            let _ = unsafe { SetWindowTheme(control, PCWSTR::null(), PCWSTR::null()) };
+        }
         "msctls_hotkey32" => unsafe {
             use windows::Win32::UI::WindowsAndMessaging::{SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
             let _ = windows::Win32::UI::Shell::SetWindowSubclass(control, Some(shortcut_box), 3, 0);
@@ -716,5 +745,50 @@ mod tests {
         let full = shortcut_words(((HOTKEYF_CONTROL | HOTKEYF_SHIFT) << 8) | 0x44);
         assert!(full.starts_with("Ctrl + Shift + ") && full.len() > "Ctrl + Shift + ".len(), "{full}");
         assert!(!full.contains("0x"), "a key's own name, not its number: {full}");
+    }
+
+    /// A slider keeps a picture of its background and draws from it. When Windows goes from light
+    /// to dark (or back) with the window open, it takes the new background, not the old one.
+    #[test]
+    fn a_slider_takes_the_new_background_when_the_look_changes() {
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, GetSysColor, HGDIOBJ};
+        use windows::Win32::UI::Controls::{ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx};
+        use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WM_PRINTCLIENT, WS_CHILD, WS_POPUP, WS_VISIBLE};
+        unsafe extern "system" fn dialog(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+            match colours(msg, wparam, lparam) {
+                Some(brush) => LRESULT(brush),
+                None => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
+            }
+        }
+        unsafe {
+            let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES };
+            let _ = InitCommonControlsEx(&controls);
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("Static"), None, WS_POPUP, 0, 0, 300, 60, None, None, None, None).expect("a window");
+            let _ = SetWindowSubclass(parent, Some(dialog), 1, 0);
+            let slider = CreateWindowExW(WINDOW_EX_STYLE(0), w!("msctls_trackbar32"), None, WS_CHILD | WS_VISIBLE, 0, 0, 200, 30, Some(parent), None, None, None).expect("a slider");
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 200, 30);
+            let old = SelectObject(dc, HGDIOBJ(bitmap.0));
+            // Its colour in the corner, clear of the track and the thumb.
+            let corner = || {
+                SendMessageW(slider, WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), Some(LPARAM(4)));
+                GetPixel(dc, 199, 29).0
+            };
+            let light = GetSysColor(COLOR_BTNFACE);
+            for (dark, background) in [(false, light), (true, DARK_WINDOW.0), (false, light), (true, DARK_WINDOW.0)] {
+                DARK.with(|cell| cell.set(Some(dark)));
+                theme_control(slider, dark);
+                assert_eq!(corner(), background, "dark: {dark}");
+            }
+            DARK.with(|cell| cell.set(None));
+            SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            let _ = DestroyWindow(parent);
+        }
     }
 }

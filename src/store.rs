@@ -81,6 +81,36 @@ impl NamedLock {
     }
 }
 
+/// Held by a test that keeps saves waiting (they keep this process's others waiting too), and by
+/// one that times a save.
+#[cfg(test)]
+pub(crate) fn one_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Another program saving in `dir`, for a test: until what this returns is dropped.
+#[cfg(test)]
+pub(crate) fn another_program_saves_in(dir: &Path) -> impl Drop + use<> {
+    struct Saving(Option<std::sync::mpsc::Sender<()>>, Option<std::thread::JoinHandle<()>>);
+    impl Drop for Saving {
+        fn drop(&mut self) {
+            self.0.take();
+            let _ = self.1.take().map(std::thread::JoinHandle::join);
+        }
+    }
+    let (dir, (stop, stopped), (began, begun)) = (dir.to_path_buf(), std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel());
+    // (Only the lock between programs, which belongs to the thread that took it.)
+    let thread = std::thread::spawn(move || {
+        let _alone = one_test();
+        let _lock = NamedLock::take(&dir, SAVE_WAIT).unwrap();
+        began.send(()).unwrap();
+        let _ = stopped.recv();
+    });
+    begun.recv().unwrap();
+    Saving(Some(stop), Some(thread))
+}
+
 impl Drop for NamedLock {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
@@ -117,6 +147,40 @@ pub struct Change {
 pub struct Store {
     config: PathBuf,
     backups: PathBuf,
+}
+
+/// Saves that don't keep the window waiting: each on a thread, in the order they were asked for.
+/// (Another window can hold the folder for `SAVE_WAIT`, and a file held by an antivirus takes
+/// another second to give up on.)
+#[derive(Default)]
+pub struct Saves {
+    last: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Saves {
+    /// `save` runs once every one before it has.
+    pub fn add(&mut self, save: impl FnOnce() + Send + 'static) {
+        let before = self.last.take();
+        self.last = Some(std::thread::spawn(move || {
+            let _ = before.map(std::thread::JoinHandle::join);
+            save();
+        }));
+    }
+
+    /// The dock is about to end: waits for what's still being saved, this long at most and only
+    /// once. Whether it's all done.
+    pub fn finish(&mut self, within: Duration) -> bool {
+        let Some(last) = self.last.take() else { return true };
+        let since = std::time::Instant::now();
+        while !last.is_finished() {
+            if since.elapsed() >= within {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = last.join();
+        true
+    }
 }
 
 /// How the dock is running, decided when the file is opened.
@@ -621,6 +685,7 @@ mod tests {
     fn a_lock_left_by_a_program_that_ended_is_taken_over() {
         let home = temp_home("abandoned");
         assert!(run_child(&home.dir, true).wait().unwrap().success());
+        let _alone = one_test();
         let started = std::time::Instant::now();
         drop(lock_folder(&home.dir).unwrap());
         assert!(started.elapsed() < Duration::from_secs(1), "no wait for a program that's gone");

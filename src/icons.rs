@@ -43,7 +43,8 @@ use windows::core::{Error, HSTRING, Interface, Result};
 
 /// Bump when the cache format or scaling changes, so old cache files are ignored.
 /// 2: icons inside files are see-through where their mask says (they were opaque black there).
-const CACHE_VERSION: u32 = 2;
+/// 3: named by the icon, then by its files down to when in the second they changed.
+const CACHE_VERSION: u32 = 3;
 const IMAGE_EXTENSIONS: &[&str] = &["png", "ico", "jpg", "jpeg", "bmp", "gif", "tif", "tiff"];
 
 /// Premultiplied BGRA pixels, top-down, stride = width * 4.
@@ -175,41 +176,50 @@ pub fn sources_for(item: &ItemConfig, bin_full: bool) -> Vec<IconSource> {
     sources
 }
 
-/// A stable cache file name for these sources at this size. Includes each source file's size
-/// and modified time, so an updated app or edited image gets a fresh icon.
-pub fn cache_key(sources: &[IconSource], size: u32) -> String {
-    let mut text = format!("v{CACHE_VERSION}|{size}");
-    for source in sources {
-        text.push_str(&format!("|{source:?}"));
+/// What a source's file was like when looked at: its size, and when it was last changed (in
+/// nanoseconds, as finely as the disk keeps it).
+type Facts = Option<(u64, u128)>;
+
+/// Looks at each source's file, in order. Nothing for a source that has no file, one that isn't
+/// there, or a server that doesn't answer (which can take many seconds to find out).
+fn facts(sources: &[IconSource]) -> Vec<Facts> {
+    let look = |source: &IconSource| {
         let file = match source {
-            IconSource::Image(f) | IconSource::Resource(f, _) | IconSource::Shell(f) => Some(f),
-            IconSource::RecycleBin { .. } | IconSource::FileType(_) => None,
+            IconSource::Image(f) | IconSource::Resource(f, _) | IconSource::Shell(f) => f,
+            IconSource::RecycleBin { .. } | IconSource::FileType(_) => return None,
         };
-        if let Some(meta) = file.and_then(|f| std::fs::metadata(f).ok()).filter(|m| m.is_file()) {
-            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            text.push_str(&format!("@{}:{}", meta.len(), modified.map_or(0, |d| d.as_secs())));
-        }
-    }
-    format!("{:016x}", fnv1a(text.as_bytes()))
+        #[cfg(test)]
+        looks::at(file);
+        let meta = std::fs::metadata(file).ok().filter(|m| m.is_file())?;
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        Some((meta.len(), modified.map_or(0, |d| d.as_nanos())))
+    };
+    sources.iter().map(look).collect()
+}
+
+/// A stable cache file name for these sources at this size: which icon it is, then what its files
+/// were like when it was made (their size and modified time), so an updated app or edited image
+/// gets a fresh icon.
+pub fn cache_key(sources: &[IconSource], size: u32) -> String {
+    key_with(sources, size, &facts(sources))
+}
+
+/// The same, with the files already looked at.
+fn key_with(sources: &[IconSource], size: u32, facts: &[Facts]) -> String {
+    format!("{}-{:016x}", icon_name(sources, size), fnv1a(format!("{facts:?}").as_bytes()))
+}
+
+/// The first half of an icon's cache file name: the same whatever its files are like, so it's
+/// known without asking a server for them.
+fn icon_name(sources: &[IconSource], size: u32) -> String {
+    format!("{:016x}", fnv1a(format!("v{CACHE_VERSION}|{size}|{sources:?}").as_bytes()))
 }
 
 /// A fingerprint of the files these sources come from (each one's size and modified time). It
 /// changes when a program is updated or an image edited, so a dock that's been running all along
 /// knows that icon is out of date.
 pub fn source_stamp(sources: &[IconSource]) -> u64 {
-    let mut text = String::new();
-    for source in sources {
-        let file = match source {
-            IconSource::Image(f) | IconSource::Resource(f, _) | IconSource::Shell(f) => Some(f),
-            IconSource::RecycleBin { .. } | IconSource::FileType(_) => None,
-        };
-        if let Some(meta) = file.and_then(|f| std::fs::metadata(f).ok()).filter(|m| m.is_file()) {
-            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            text.push_str(&format!("{}:{}", meta.len(), modified.map_or(0, |d| d.as_nanos())));
-        }
-        text.push('|');
-    }
-    fnv1a(text.as_bytes())
+    fnv1a(format!("{:?}", facts(sources)).as_bytes())
 }
 
 /// Takes fresh fingerprints (see `source_stamp`): records the ones seen for the first time, and
@@ -258,13 +268,60 @@ fn write_cached(path: &Path, pixels: &Pixels) {
     }
 }
 
-/// Deletes cache files that aren't in `keep` (icons no longer on the dock, old sizes).
-pub fn prune_cache(dir: &Path, keep: &HashSet<String>) {
+/// The icons a dock needs in its cache: each one's sources, and its size.
+type Keep = Vec<(Vec<IconSource>, u32)>;
+
+/// An icon being written has another name until it's whole; one still there after this long was
+/// left by a helper that was stopped.
+const LEFT_BEHIND: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Whether a file in the cache folder is one of the dock's icons, by its name: two numbers, or
+/// one as older versions named them.
+fn is_icon_name(stem: &str) -> bool {
+    let number = |text: &str| text.len() == 16 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    stem.split_once('-').map_or(number(stem), |(icon, files)| number(icon) && number(files))
+}
+
+/// Deletes the icons in the cache that aren't in `keep` (no longer on the dock, old sizes, made
+/// before their program was updated). Anything else in the folder is left alone. An icon from a
+/// server is kept whatever its file is like now: finding out could take many seconds, and one
+/// that's away for now has its icon there when it's back. Stops when `waiting` says there's
+/// something better to do, and says whether it finished.
+fn prune_cache(dir: &Path, keep: &Keep, mut waiting: impl FnMut() -> bool) -> bool {
+    let (mut whole, mut any) = (HashSet::new(), HashSet::new());
+    for (sources, size) in keep {
+        if on_network(sources) {
+            any.insert(icon_name(sources, *size));
+        } else {
+            whole.insert(cache_key(sources, *size));
+        }
+    }
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if waiting() {
+            return false;
+        }
         let path = entry.path();
-        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        if !keep.contains(&stem) {
+        let part = |part: Option<&std::ffi::OsStr>| part.map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let (stem, kind) = (part(path.file_stem()), part(path.extension()));
+        let unwanted = match kind.as_str() {
+            "bgra" => !whole.contains(&stem) && !stem.split_once('-').is_some_and(|(icon, _)| any.contains(icon)),
+            "tmp" => entry.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LEFT_BEHIND)),
+            _ => false,
+        };
+        if unwanted && is_icon_name(&stem) {
             let _ = std::fs::remove_file(path);
+        }
+    }
+    true
+}
+
+/// Deletes what a server's icon looked like before its file changed. (`prune_cache` can't tell.)
+fn forget_older(dir: &Path, key: &str) {
+    let Some((icon, _)) = key.split_once('-') else { return };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.strip_suffix(".bgra").is_some_and(|stem| stem != key && stem.split_once('-').is_some_and(|(other, _)| other == icon)) {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -613,19 +670,30 @@ pub struct Job {
     pub sources: Vec<IconSource>,
     /// Also get this size into the cache (the hover size), so a first hover needn't wait.
     pub also: Option<u32>,
+    /// Which asking this was, so an answer can be told from one to an earlier asking (0 where the
+    /// generation is enough).
+    pub ticket: u64,
+}
+
+impl Job {
+    /// What came of it.
+    pub fn done(&self, pixels: Option<Pixels>) -> Done {
+        Done { generation: self.generation, item: self.item, part: self.part, ticket: self.ticket, pixels }
+    }
 }
 
 pub struct Done {
     pub generation: u64,
     pub item: usize,
     pub part: Part,
+    pub ticket: u64,
     pub pixels: Option<Pixels>,
 }
 
 enum Task {
     Load(Job),
-    /// Keep only these icons (sources, size) in the cache; delete the rest.
-    Prune(Vec<(Vec<IconSource>, u32)>),
+    /// Keep only these icons in the cache; delete the rest.
+    Prune(Keep),
 }
 
 /// Loads icons in the background and wakes the dock window with `message` when results arrive.
@@ -676,9 +744,31 @@ impl IconWorker {
         let _ = queue.send(Task::Load(job));
     }
 
-    /// Once the queued loads finish, deletes cache files not needed for `keep`.
-    pub fn prune(&self, keep: Vec<(Vec<IconSource>, u32)>) {
+    /// Once nothing's waiting to be loaded, deletes cache files not needed for `keep`: the whole
+    /// list for the newest layout, which replaces any given before.
+    pub fn prune(&self, keep: Keep) {
         let _ = self.tasks.send(Task::Prune(keep));
+    }
+}
+
+/// A worker that does nothing by itself: a test answers what was asked of it, in any order.
+#[cfg(test)]
+pub(crate) struct Held(Receiver<Task>);
+
+#[cfg(test)]
+impl Held {
+    pub fn worker() -> (IconWorker, Self) {
+        let (tasks, asked) = std::sync::mpsc::channel();
+        let network = OnceLock::new();
+        let _ = network.set(tasks.clone());
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let setup = WorkerSetup { done: done.clone(), cache: PathBuf::new(), hwnd: 0, message: 0, cache_only: true };
+        (IconWorker { tasks, network, setup, done }, Self(asked))
+    }
+
+    /// The icons asked for since the last time.
+    pub fn jobs(&self) -> Vec<Job> {
+        self.0.try_iter().filter_map(|task| match task { Task::Load(job) => Some(job), Task::Prune(_) => None }).collect()
     }
 }
 
@@ -687,9 +777,21 @@ pub fn cached(cache: &Path, sources: &[IconSource], size: u32) -> Option<Pixels>
     read_cached(&cache.join(format!("{}.bgra", cache_key(sources, size))), size)
 }
 
+/// An icon to be made, and the cache file it goes to if its own files stay as they are now.
+struct Wanted {
+    sources: Vec<IconSource>,
+    size: u32,
+    file: PathBuf,
+    /// From a server, and all its files were there: any other icon of its name is an older one.
+    newest: bool,
+}
+
 /// The dock's side: icons come only from the cache. What's missing is made by a short-lived
 /// helper process (`make_with_helper`), so Windows' icon machinery (~11 MB, kept for good once
 /// loaded) and any shell extension's bugs stay out of the dock.
+///
+/// A source's files are looked at once as its icon is asked for, and once more for an icon that
+/// didn't turn up where it should: a server that's away answers each look only after a while.
 fn worker(tasks: Receiver<Task>, done: Arc<Mutex<Vec<Done>>>, cache: PathBuf, hwnd: isize, message: u32, cache_only: bool) {
     let _ = std::fs::create_dir_all(&cache);
     let deliver = |results: Vec<Done>| {
@@ -703,62 +805,86 @@ fn worker(tasks: Receiver<Task>, done: Arc<Mutex<Vec<Done>>>, cache: PathBuf, hw
             let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), message, WPARAM(0), LPARAM(0));
         }
     };
-    while let Ok(first) = tasks.recv() {
+    // What the newest layout keeps. The cache is tidied only when nothing's waiting: an icon asked
+    // for since then may belong to a newer layout, whose own list is still to come.
+    let mut keep: Option<Keep> = None;
+    let mut next: Option<Task> = None;
+    loop {
+        if next.is_none() {
+            next = tasks.try_recv().ok();
+        }
+        if next.is_none() && let Some(list) = keep.take() {
+            let whole = prune_cache(&cache, &list, || {
+                next = tasks.try_recv().ok();
+                next.is_some()
+            });
+            if !whole {
+                keep = Some(list);
+            }
+        }
+        let Some(first) = next.take().or_else(|| tasks.recv().ok()) else { return };
         // Take everything already waiting, so a whole relayout's icons go in one batch.
         let mut batch = vec![first];
         while let Ok(more) = tasks.try_recv() {
             batch.push(more);
         }
-        let (mut ready, mut missing, mut extra, mut prunes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut ready, mut missing, mut wanted) = (Vec::new(), Vec::new(), Vec::new());
+        let mut extra = Vec::new();
         for task in batch {
-            match task {
-                Task::Load(job) => {
-                    if let Some(size) = job.also.filter(|&size| !cache_only && !cached_exists(&cache, &job.sources, size)) {
-                        extra.push((job.sources.clone(), size));
-                    }
-                    match cached(&cache, &job.sources, job.size) {
-                        Some(pixels) => ready.push(Done { generation: job.generation, item: job.item, part: job.part, pixels: Some(pixels) }),
-                        None if cache_only => ready.push(Done { generation: job.generation, item: job.item, part: job.part, pixels: None }),
-                        None => missing.push(job),
-                    }
+            let job = match task {
+                Task::Load(job) => job,
+                Task::Prune(list) => {
+                    keep = Some(list);
+                    continue;
                 }
-                Task::Prune(keep) => prunes.push(keep),
+            };
+            let facts = facts(&job.sources);
+            let newest = on_network(&job.sources) && facts.iter().all(Option::is_some);
+            let place = |size: u32| Wanted { sources: job.sources.clone(), size, file: cache.join(format!("{}.bgra", key_with(&job.sources, size, &facts))), newest };
+            if let Some(also) = job.also.filter(|_| !cache_only).map(place).filter(|also| !also.file.is_file()) {
+                extra.push(also);
+            }
+            let icon = place(job.size);
+            match read_cached(&icon.file, job.size) {
+                Some(pixels) => ready.push(job.done(Some(pixels))),
+                None if cache_only => ready.push(job.done(None)),
+                None => {
+                    missing.push((job, icon.file.clone()));
+                    wanted.push(icon);
+                }
             }
         }
         deliver(ready);
-        if !missing.is_empty() || !extra.is_empty() {
-            let mut wanted: Vec<(Vec<IconSource>, u32)> = missing.iter().map(|job| (job.sources.clone(), job.size)).collect();
-            wanted.extend(extra);
-            // Several reloads' worth can be waiting: each icon once.
-            let mut seen = HashSet::new();
-            wanted.retain(|(sources, size)| seen.insert(cache_key(sources, *size)));
-            // Each one shows as soon as it's made, not when the last one is.
-            make_with_helpers(&wanted, &cache, || {
-                let mut now = Vec::new();
-                missing.retain(|job| match cached_exists(&cache, &job.sources, job.size).then(|| cached(&cache, &job.sources, job.size)).flatten() {
-                    Some(pixels) => {
-                        now.push(Done { generation: job.generation, item: job.item, part: job.part, pixels: Some(pixels) });
-                        false
-                    }
-                    None => true,
-                });
-                deliver(now);
-            });
-            let made = missing
-                .into_iter()
-                .map(|job| {
-                    let pixels = cached(&cache, &job.sources, job.size);
-                    if pixels.is_none() {
-                        log_warn!("no icon from {:?}; showing a placeholder", job.sources);
-                    }
-                    Done { generation: job.generation, item: job.item, part: job.part, pixels }
-                })
-                .collect();
-            deliver(made);
+        if wanted.is_empty() && extra.is_empty() {
+            continue;
         }
-        for keep in prunes {
-            let keys = keep.iter().map(|(sources, size)| cache_key(sources, *size)).collect();
-            prune_cache(&cache, &keys);
+        wanted.extend(extra);
+        // Several reloads' worth can be waiting: each icon once.
+        let mut seen = HashSet::new();
+        wanted.retain(|icon| seen.insert(icon.file.clone()));
+        // Each one shows as soon as it's made, not when the last one is.
+        make_with_helpers(&wanted, &cache, || {
+            let mut now = Vec::new();
+            missing.retain(|(job, file)| match file.is_file().then(|| read_cached(file, job.size)).flatten() {
+                Some(pixels) => {
+                    now.push(job.done(Some(pixels)));
+                    false
+                }
+                None => true,
+            });
+            deliver(now);
+        });
+        // One that isn't there by now can't be made, or its file changed while it was.
+        let last = missing.into_iter().map(|(job, _)| {
+            let pixels = cached(&cache, &job.sources, job.size);
+            if pixels.is_none() {
+                log_warn!("no icon from {:?}; showing a placeholder", job.sources);
+            }
+            job.done(pixels)
+        });
+        deliver(last.collect());
+        for icon in wanted.iter().filter(|icon| icon.newest && icon.file.is_file()) {
+            forget_older(&cache, &icon.file.file_stem().unwrap_or_default().to_string_lossy());
         }
     }
 }
@@ -769,10 +895,6 @@ pub fn on_network(sources: &[IconSource]) -> bool {
         IconSource::Image(path) | IconSource::Resource(path, _) | IconSource::Shell(path) => places::on_network(path),
         IconSource::RecycleBin { .. } | IconSource::FileType(_) => false,
     })
-}
-
-fn cached_exists(cache: &Path, sources: &[IconSource], size: u32) -> bool {
-    cache.join(format!("{}.bgra", cache_key(sources, size))).is_file()
 }
 
 // ---- The helper process ----------------------------------------------------------------------
@@ -791,7 +913,7 @@ const MAX_HELPERS: usize = 3;
 /// processes at once, and waits for them. Each takes every so-many'th icon from the first, so the
 /// first ones (those in sight) come first. `made` is called every little while as icons land in
 /// the cache, and once at the end.
-fn make_with_helpers(wanted: &[(Vec<IconSource>, u32)], cache: &Path, mut made: impl FnMut()) {
+fn make_with_helpers(wanted: &[Wanted], cache: &Path, mut made: impl FnMut()) {
     use std::time::{Duration, Instant};
     struct Helper {
         child: std::process::Child,
@@ -806,7 +928,7 @@ fn make_with_helpers(wanted: &[(Vec<IconSource>, u32)], cache: &Path, mut made: 
     for first in 0..helpers {
         let share: Vec<usize> = (first..wanted.len()).step_by(helpers).collect();
         let list = std::env::temp_dir().join(format!("desktop-dock-icons-{}-{}.txt", std::process::id(), unique()));
-        let text: String = share.iter().map(|&i| encode_job(wanted[i].1, &wanted[i].0) + "\n").collect();
+        let text: String = share.iter().map(|&i| encode_job(wanted[i].size, &wanted[i].sources) + "\n").collect();
         if std::fs::write(&list, text).is_err() {
             log_warn!("couldn't hand icons to the helper");
             continue;
@@ -833,7 +955,7 @@ fn make_with_helpers(wanted: &[(Vec<IconSource>, u32)], cache: &Path, mut made: 
                 Ok(None) => {
                     // Each icon it makes lands in the cache: that's its progress.
                     if count {
-                        let now_made = helper.share.iter().filter(|&&i| cached_exists(cache, &wanted[i].0, wanted[i].1)).count();
+                        let now_made = helper.share.iter().filter(|&&i| wanted[i].file.is_file()).count();
                         if now_made > helper.made {
                             (helper.made, helper.progress) = (now_made, Instant::now());
                         }
@@ -911,6 +1033,54 @@ pub fn decode_job(line: &str) -> Option<(u32, Vec<IconSource>)> {
         .collect::<Option<Vec<_>>>()?;
     (!sources.is_empty()).then_some((size, sources))
 }
+/// The looks at icons' files during the tests: which thread asked, and a server that doesn't
+/// answer until it's let.
+#[cfg(test)]
+pub(crate) mod looks {
+    use std::sync::{Condvar, Mutex};
+
+    #[derive(Default)]
+    struct State {
+        asked: Vec<(String, std::thread::ThreadId)>,
+        silent: Vec<String>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State { asked: Vec::new(), silent: Vec::new() });
+    static ANSWERED: Condvar = Condvar::new();
+
+    /// Someone looks at `path`: noted, and kept waiting while its server is silent.
+    pub fn at(path: &str) {
+        let mut state = STATE.lock().unwrap();
+        state.asked.push((path.to_string(), std::thread::current().id()));
+        ANSWERED.notify_all();
+        while state.silent.iter().any(|server| path.starts_with(server.as_str())) {
+            state = ANSWERED.wait(state).unwrap();
+        }
+    }
+
+    /// A server that keeps whoever asks waiting, until this is dropped.
+    pub struct Silent(String);
+
+    impl Silent {
+        pub fn server(name: &str) -> Self {
+            STATE.lock().unwrap().silent.push(name.to_string());
+            Self(name.to_string())
+        }
+    }
+
+    impl Drop for Silent {
+        fn drop(&mut self) {
+            STATE.lock().unwrap().silent.retain(|server| *server != self.0);
+            ANSWERED.notify_all();
+        }
+    }
+
+    /// The threads that looked at anything on `server` so far.
+    pub fn askers(server: &str) -> Vec<std::thread::ThreadId> {
+        STATE.lock().unwrap().asked.iter().filter(|(path, _)| path.starts_with(server)).map(|(_, thread)| *thread).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1072,5 +1242,232 @@ mod tests {
         assert!(!on_network(&shell(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")));
         assert!(!on_network(&shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")));
         assert!(!on_network(&[IconSource::RecycleBin { full: false }]));
+    }
+
+    /// A new folder in %TEMP% for one test's files.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dock-icons-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes `bytes` and dates the file this many milliseconds into a second.
+    fn write_at(file: &Path, bytes: &[u8], millis: u64) {
+        std::fs::write(file, bytes).unwrap();
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000 + millis);
+        std::fs::File::options().write(true).open(file).unwrap().set_modified(when).unwrap();
+        assert_eq!(std::fs::metadata(file).unwrap().modified().unwrap(), when, "this disk keeps times to the millisecond");
+    }
+
+    #[test]
+    fn review_same_length_subsecond_replacement_must_change_cache_key() {
+        let dir = scratch("subsecond");
+        let file = dir.join("icon.png");
+        let sources = vec![IconSource::Image(file.to_string_lossy().into_owned())];
+        write_at(&file, b"one", 100);
+        let (key, stamp) = (cache_key(&sources, 80), source_stamp(&sources));
+        write_at(&file, b"two", 900);
+        assert_ne!(source_stamp(&sources), stamp, "seen as changed");
+        assert_ne!(cache_key(&sources, 80), key, "so it's a different icon in the cache");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A one-colour picture (always the same length).
+    fn picture(blue: u8, green: u8, red: u8) -> Vec<u8> {
+        let mut bytes = b"BM".to_vec();
+        for field in [54u32 + 4 * 16, 0, 54, 40, 4, 4] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[1, 0, 32, 0]);
+        bytes.extend_from_slice(&[0; 24]);
+        bytes.extend([blue, green, red, 255].repeat(16));
+        bytes
+    }
+
+    #[test]
+    fn a_picture_replaced_within_the_second_shows_without_clearing_the_cache() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        let dir = scratch("replaced");
+        let cache = dir.join("cache");
+        let loader = IconLoader::new(Some(cache.clone())).unwrap();
+        let (file, other) = (dir.join("icon.bmp"), dir.join("other.bmp"));
+        let of = |file: &Path| vec![IconSource::Image(file.to_string_lossy().into_owned())];
+        write_at(&other, &picture(0, 255, 0), 100);
+        write_at(&file, &picture(255, 0, 0), 100);
+        assert!(loader.load(&of(&other), 4).is_some());
+        assert_eq!(&loader.load(&of(&file), 4).unwrap().data[..3], &[255, 0, 0], "blue");
+        write_at(&file, &picture(0, 0, 255), 900);
+        assert_eq!(&loader.load(&of(&file), 4).unwrap().data[..3], &[0, 0, 255], "red now");
+        assert!(cached(&cache, &of(&other), 4).is_some(), "the other icon is still in the cache");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Puts a 1 px icon for a made-up place in the cache, and gives where it comes from.
+    fn seed(cache: &Path, name: &str) -> Vec<IconSource> {
+        let sources = vec![IconSource::Shell(name.to_string())];
+        write_cached(&cache.join(format!("{}.bgra", cache_key(&sources, 1))), &Pixels { width: 1, height: 1, data: vec![1, 2, 3, 255] });
+        assert!(cached(cache, &sources, 1).is_some());
+        sources
+    }
+
+    /// Runs a worker over these tasks, all waiting before it starts, until it has done them.
+    fn work_through(cache: &Path, tasks: Vec<Task>) -> Vec<Done> {
+        let (send, receive) = std::sync::mpsc::channel();
+        for task in tasks {
+            send.send(task).unwrap();
+        }
+        drop(send);
+        let done = Arc::new(Mutex::new(Vec::new()));
+        worker(receive, done.clone(), cache.to_path_buf(), 0, 0, true);
+        std::mem::take(&mut *done.lock().unwrap())
+    }
+
+    /// The names of what's in the cache afterwards, of these.
+    fn left<'a>(cache: &Path, all: &[(&'a str, &Vec<IconSource>)]) -> Vec<&'a str> {
+        all.iter().filter(|(_, sources)| cached(cache, sources, 1).is_some()).map(|(name, _)| *name).collect()
+    }
+
+    #[test]
+    fn review_pruning_two_snapshots_must_retain_newest() {
+        let keep = |all: &[&Vec<IconSource>]| Task::Prune(all.iter().map(|sources| ((*sources).clone(), 1)).collect());
+        let cache = scratch("prune");
+        let seeded = |cache: &Path| (seed(cache, "::{A}"), seed(cache, "::{B}"), seed(cache, "::{C}"));
+        let (a, b, c) = seeded(&cache);
+        let all = [("a", &a), ("b", &b), ("c", &c)];
+        work_through(&cache, vec![keep(&[&a]), keep(&[&b])]);
+        assert_eq!(left(&cache, &all), ["b"], "the newest alone says what's kept");
+        seeded(&cache);
+        work_through(&cache, vec![keep(&[&a, &b]), keep(&[&b, &c])]);
+        assert_eq!(left(&cache, &all), ["b", "c"], "overlapping");
+        seeded(&cache);
+        work_through(&cache, vec![keep(&[&a, &c]), keep(&[&a, &c])]);
+        assert_eq!(left(&cache, &all), ["a", "c"], "the same twice");
+        seeded(&cache);
+        work_through(&cache, vec![keep(&[&a, &b]), keep(&[])]);
+        assert!(left(&cache, &all).is_empty(), "an empty dock keeps none");
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn a_newer_layouts_icon_is_there_whatever_was_kept_before_it() {
+        // Kept for an older layout, then the newer one asks for B before saying it keeps it.
+        let cache = scratch("prune-load");
+        let (a, b) = (seed(&cache, "::{A}"), seed(&cache, "::{B}"));
+        let job = Job { generation: 2, item: 0, size: 1, part: Part::Base, sources: b.clone(), also: None, ticket: 0 };
+        let done = work_through(&cache, vec![Task::Prune(vec![(a.clone(), 1)]), Task::Load(job), Task::Prune(vec![(b.clone(), 1)])]);
+        assert!(done.len() == 1 && done[0].pixels.is_some());
+        assert_eq!(left(&cache, &[("a", &a), ("b", &b)]), ["b"]);
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn pruning_leaves_what_isnt_a_finished_icon_alone() {
+        let cache = scratch("prune-others");
+        let a = seed(&cache, "::{A}");
+        // Someone's own file, a folder, and an icon a helper is writing right now.
+        let own = cache.join("notes.txt");
+        let writing = cache.join("0123456789abcdef.tmp");
+        std::fs::write(&own, b"mine").unwrap();
+        std::fs::write(&writing, b"half").unwrap();
+        std::fs::create_dir(cache.join("folder")).unwrap();
+        work_through(&cache, vec![Task::Prune(Vec::new())]);
+        assert!(cached(&cache, &a, 1).is_none(), "an icon not kept goes");
+        assert!(own.is_file() && cache.join("folder").is_dir(), "a file that isn't the dock's stays");
+        assert!(writing.is_file(), "one being written stays");
+        // One left by a helper that was stopped long ago goes.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        std::fs::File::options().write(true).open(&writing).unwrap().set_modified(old).unwrap();
+        work_through(&cache, vec![Task::Prune(Vec::new())]);
+        assert!(!writing.exists());
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    /// Waits for `ready`, `seconds` at most.
+    fn comes(seconds: u64, mut ready: impl FnMut() -> bool) -> bool {
+        let since = std::time::Instant::now();
+        while since.elapsed().as_secs() < seconds {
+            if ready() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn a_silent_server_holds_up_no_icon_from_this_pc() {
+        let server = r"\\dd-silent-prune\";
+        let cache = scratch("silent");
+        let local = seed(&cache, "::{LOCAL}");
+        let remote = vec![IconSource::Shell(format!(r"{server}share\tool.exe"))];
+        let worker = IconWorker::start_in(cache.clone(), HWND::default(), 0, true);
+        let silent = looks::Silent::server(server);
+        // A layout with the server's icon in it: the clean-up after it, then a hover.
+        worker.prune(vec![(remote.clone(), 1), (local.clone(), 1)]);
+        comes(1, || !looks::askers(server).is_empty());
+        worker.request(Job { generation: 1, item: 0, size: 1, part: Part::Zoom, sources: local.clone(), also: None, ticket: 0 });
+        let came = comes(3, || !worker.done.lock().unwrap().is_empty());
+        drop(silent);
+        assert!(came, "the hover's icon came while the server said nothing");
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn a_servers_icon_stays_in_the_cache_while_the_server_is_away() {
+        // The key it had with the server there: with the file's size and time in it.
+        let dir = scratch("away");
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let file = dir.join("tool.exe");
+        write_at(&file, b"a program", 100);
+        // (Written this way it's taken for a server's file, though it's on this PC.)
+        let sources = vec![IconSource::Shell(format!("//?/{}", file.to_string_lossy().replace('\\', "/")))];
+        assert!(on_network(&sources));
+        let key = cache_key(&sources, 1);
+        let icon = cache.join(format!("{key}.bgra"));
+        write_cached(&icon, &Pixels { width: 1, height: 1, data: vec![1, 2, 3, 255] });
+        std::fs::rename(&file, dir.join("away")).unwrap();
+        assert_ne!(cache_key(&sources, 1), key, "nothing's known of the file now");
+        work_through(&cache, vec![Task::Prune(vec![(sources.clone(), 1)])]);
+        assert!(icon.is_file(), "its icon is kept for when it's back");
+        std::fs::rename(dir.join("away"), &file).unwrap();
+        assert!(cached(&cache, &sources, 1).is_some(), "and shows at once then");
+        work_through(&cache, vec![Task::Prune(Vec::new())]);
+        assert!(!icon.exists(), "taken off the dock, it goes");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_servers_updated_icon_replaces_the_one_it_had() {
+        let cache = scratch("older");
+        let name = "0123456789abcdef";
+        let (old, new, other) = (format!("{name}-{}", "1".repeat(16)), format!("{name}-{}", "2".repeat(16)), format!("{}-{}", "f".repeat(16), "1".repeat(16)));
+        for key in [&old, &new, &other] {
+            std::fs::write(cache.join(format!("{key}.bgra")), b"icon").unwrap();
+        }
+        forget_older(&cache, &new);
+        let there = |key: &str| cache.join(format!("{key}.bgra")).is_file();
+        assert!(!there(&old) && there(&new) && there(&other));
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn a_servers_file_is_asked_about_a_few_times_only_and_never_by_the_asker() {
+        // Its icon can't be made here (the helper is this test program, which makes none).
+        let server = r"\\dd-counted\";
+        let cache = scratch("counted");
+        let worker = IconWorker::start_in(cache.clone(), HWND::default(), 0, false);
+        let sources = vec![IconSource::Shell(format!(r"{server}share\tool.exe"))];
+        worker.prune(vec![(sources.clone(), 1)]);
+        worker.request(Job { generation: 1, item: 0, size: 1, part: Part::Base, sources, also: Some(2), ticket: 0 });
+        assert!(comes(20, || !worker.done.lock().unwrap().is_empty()), "answered, with nothing to show");
+        let askers = looks::askers(server);
+        assert!(!askers.contains(&std::thread::current().id()));
+        assert!(askers.windows(2).all(|two| two[0] == two[1]), "one thread asks: the network's own");
+        assert_eq!(askers.len(), 2, "once as it's asked for, once when it didn't turn up");
+        let _ = std::fs::remove_dir_all(cache);
     }
 }

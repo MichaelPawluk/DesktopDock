@@ -772,6 +772,72 @@ mod tests {
         println!("{} texts in {}", places.len(), path.display());
     }
 
+    /// A text with its blanks filled the way the settings pages do, at their usual longest.
+    fn filled(text: &str) -> String {
+        let usual = [
+            ("{memory}", "12.3"),
+            ("{watchdog}", "1.7"),
+            ("{total}", "14.0"),
+            ("{all}", "123.4"),
+            ("{icons}", "100.0"),
+            ("{backups}", "12.3"),
+            ("{logs}", "10.1"),
+            ("{version}", "1.10.10"),
+            ("{when}", "12/24/2026 10:43 PM"),
+            ("{shortcut}", "Ctrl+Shift+Alt+F12"),
+        ];
+        usual.iter().fold(text.to_string(), |text, (blank, value)| text.replace(blank, value))
+    }
+
+    /// The texts the code puts into the settings pages, each in the room its control has in the
+    /// .rc: what the drop-down lists offer, the notes, what's used and what's new (their blanks
+    /// filled by `filled`), the pages' names in the list and above them.
+    fn code_texts() -> Vec<RcText> {
+        use crate::settings::{HOVER_MOVES, HOVER_ZOOMS, LAUNCH_EFFECTS, SECTIONS};
+        let owned = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let notes: Vec<String> = english::all().into_keys().filter(|text| text.starts_with("Another screen sits right ") || text.starts_with("The taskbar ")).collect();
+        assert!(notes.len() >= 6, "the Screen page's notes were found: {notes:?}");
+        let sections: Vec<String> = SECTIONS.iter().map(|(name, ..)| name.to_string()).collect();
+        let lists = [
+            (1318, HOVER_ZOOMS.iter().map(|(_, name)| name.to_string()).collect::<Vec<_>>()),
+            (1319, HOVER_MOVES.iter().map(|(_, name)| name.to_string()).collect()),
+            (1314, LAUNCH_EFFECTS.iter().map(|(_, name)| name.to_string()).collect()),
+            (1315, owned(&["Light", "Dark", "Glass", "Frosted", "Capsule"])),
+            (1307, owned(&["Never", "On hover", "Always"])),
+            (1316, owned(&["None", "Windows accent colour", "Each icon's own colour"])),
+            (1413, owned(&["Slides out of sight", "Stays out, behind windows", "Stays out, always behind windows", "Stays out, on top of windows"])),
+            (2101, owned(&["The main screen"])),
+            (2106, owned(&["Top", "Bottom", "Left", "Right"])),
+            (2108, owned(&["Shrink to fit the screen", "Keep their size, scroll with arrows"])),
+            (2111, owned(&["As many as fit"])),
+            (1116, owned(&["Normal window", "Minimised", "Maximised"])),
+            (1123, owned(&["Open the folder", "Show what's inside", "Show what's inside, without scrolling", "Show what's inside as a list"])),
+            (2102, notes),
+            (2105, owned(&["Press it again, or Esc, to send the dock back. It needs Ctrl or Alt.", "Another program already uses {shortcut}. Choose another."])),
+            (1004, sections.clone()),
+            (1702, owned(&["Uses {all} MB: icons {icons} MB, backups {backups} MB, logs {logs} MB, and dock.toml itself."])),
+            (1904, english::all().into_keys().filter(|text| text.starts_with("The dock is using {memory} MB")).collect()),
+            (1913, english::all().into_keys().filter(|text| ["Desktop Dock {version} is out. ", "You have the newest version.", "Not checked yet.", "Installing Desktop Dock {version}"].iter().any(|start| text.starts_with(start))).collect()),
+        ];
+        assert_eq!((lists[lists.len() - 2].1.len(), lists[lists.len() - 1].1.len()), (2, 5), "About's texts were found");
+        let mut found = Vec::new();
+        for (id, names) in lists {
+            let line = include_str!("../assets/desktop-dock.rc")
+                .lines()
+                .map(str::trim)
+                .find(|line| (line.starts_with("COMBOBOX") || line.starts_with("LTEXT")) && line.contains(&format!(" {id},")))
+                .unwrap_or_else(|| panic!("no control {id}"));
+            let kind = line.split_whitespace().next().unwrap_or_default();
+            // `[text,] id, x, y, width, height`
+            let fields: Vec<i32> = line.split(',').map(|field| field.split_whitespace().last().unwrap_or_default()).filter_map(|field| field.parse().ok()).collect();
+            let (width, height) = (fields[3], if kind == "COMBOBOX" { 14 } else { fields[4] });
+            found.extend(names.into_iter().map(|text| RcText { dialog: "code".into(), kind: kind.into(), id, text, width, height, cut_on_purpose: false }));
+        }
+        // The list of pages: what a row has beside its symbol (chrome::draw_row), of the list's 100.
+        found.extend(sections.into_iter().map(|text| RcText { dialog: "100".into(), kind: "LTEXT".into(), id: 1001, text, width: 74, height: 10, cut_on_purpose: false }));
+        found
+    }
+
     /// A dialog control with a text, from the .rc: its dialog, kind, id, text and size in dialog
     /// units.
     struct RcText {
@@ -819,89 +885,146 @@ mod tests {
             CreateCompatibleDC, CreateFontW, DT_CALCRECT, DT_SINGLELINE, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, GetTextMetricsW, HGDIOBJ, SelectObject, TEXTMETRICW,
         };
         use windows::core::w;
-        let texts = rc_texts();
+        let mut texts = rc_texts();
         assert!(texts.len() > 50, "the dialogs' texts were found ({})", texts.len());
+        texts.extend(code_texts());
         let mut problems = Vec::new();
-        unsafe {
-            // At 100%, a point is 4/3 of a pixel. The layouts are in the dialogs' own font's units
-            // (FONT 9, "Segoe UI"); the settings window, Properties and the icon picker show their
-            // text a size larger (chrome::BODY_POINTS), headings a point more, semibold; setup and
-            // removal keep the dialogs' own, with a title-size heading.
-            let pixels = |points: f32| -((points * 96.0 / 72.0).round() as i32);
-            let make = |points: f32, weight: i32| {
-                CreateFontW(pixels(points), 0, 0, 0, weight, 0, 0, 0, Default::default(), Default::default(), Default::default(), Default::default(), 0, w!("Segoe UI"))
-            };
-            let semibold = 600;
-            let layout_font = make(9.0, 400);
-            let body = make(crate::chrome::BODY_POINTS, 400);
-            let heading = make(crate::chrome::BODY_POINTS + 1.0, semibold);
-            let title = make(crate::chrome::TITLE_POINTS, semibold);
-            let dc = CreateCompatibleDC(None);
-            let old = SelectObject(dc, HGDIOBJ(layout_font.0));
-            let size = |text: &str, wrap_width: Option<i32>| {
-                let mut wide: Vec<u16> = text.encode_utf16().collect();
-                let mut r = RECT { left: 0, top: 0, right: wrap_width.unwrap_or(10_000), bottom: 0 };
-                let flags = DT_CALCRECT | if wrap_width.is_some() { DT_WORDBREAK } else { DT_SINGLELINE };
-                DrawTextW(dc, &mut wide, &mut r, flags);
-                (r.right - r.left, r.bottom - r.top)
-            };
-            let line_height = || {
-                let mut metrics = TEXTMETRICW::default();
-                let _ = GetTextMetricsW(dc, &mut metrics);
-                metrics.tmHeight
-            };
-            // Dialog units: a quarter of the layout font's average letter across, an eighth of its
-            // height down.
-            let (letters, _) = size("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", None);
-            let base_x = (letters / 26 + 1) / 2;
-            let base_y = line_height();
-            for (index, language) in LANGUAGES.iter().enumerate() {
-                for rc in &texts {
-                    let shown = match table(index).get(&rc.text) {
-                        Some(Entry::One(text)) if index != 0 => text.as_str(),
-                        _ => rc.text.as_str(),
-                    };
-                    let setup = matches!(rc.dialog.as_str(), "110" | "111");
-                    let font = match rc.id {
-                        2002 if setup => title,
-                        1098 | 1902 if !setup => heading,
-                        _ if setup => layout_font,
-                        _ => body,
-                    };
-                    SelectObject(dc, HGDIOBJ(font.0));
+        // At each of Windows' usual scalings: letters and layouts are rounded to whole pixels, so a
+        // text that just fits at one may not at another.
+        for dpi in [96, 120, 144, 168, 192] {
+            unsafe {
+                // At 100%, a point is 4/3 of a pixel. The layouts are in the dialogs' own font's units
+                // (FONT 9, "Segoe UI"); the settings window, Properties and the icon picker show their
+                // text a size larger (chrome::BODY_POINTS), headings a point more, semibold; setup and
+                // removal keep the dialogs' own, with a title-size heading.
+                let pixels = |points: f32| -((points * dpi as f32 / 72.0).round() as i32);
+                let make = |points: f32, weight: i32| {
+                    CreateFontW(pixels(points), 0, 0, 0, weight, 0, 0, 0, Default::default(), Default::default(), Default::default(), Default::default(), 0, w!("Segoe UI"))
+                };
+                let semibold = 600;
+                let layout_font = make(9.0, 400);
+                let body = make(crate::chrome::BODY_POINTS, 400);
+                let heading = make(crate::chrome::BODY_POINTS + 1.0, semibold);
+                let title = make(crate::chrome::TITLE_POINTS, semibold);
+                let dc = CreateCompatibleDC(None);
+                let old = SelectObject(dc, HGDIOBJ(layout_font.0));
+                let size = |text: &str, wrap_width: Option<i32>| {
+                    let mut wide: Vec<u16> = text.encode_utf16().collect();
+                    let mut r = RECT { left: 0, top: 0, right: wrap_width.unwrap_or(10_000), bottom: 0 };
+                    let flags = DT_CALCRECT | if wrap_width.is_some() { DT_WORDBREAK } else { DT_SINGLELINE };
+                    DrawTextW(dc, &mut wide, &mut r, flags);
+                    (r.right - r.left, r.bottom - r.top)
+                };
+                let line_height = || {
                     let mut metrics = TEXTMETRICW::default();
                     let _ = GetTextMetricsW(dc, &mut metrics);
-                    let (width, height) = (rc.width * base_x / 4, rc.height * base_y / 8);
-                    // A text's line must fit the control's height (the same in every language).
-                    if index == 0 && rc.kind.ends_with("TEXT") && metrics.tmHeight > height {
-                        problems.push(format!("dialog {} {} '{}' ({} DLU tall: a line needs {} px, it has {})", rc.dialog, rc.kind, rc.text, rc.height, metrics.tmHeight, height));
-                    }
-                    // Room the control itself takes: a button's edges, a tick box and its gap.
-                    let taken = match rc.kind.as_str() {
-                        "PUSHBUTTON" | "DEFPUSHBUTTON" => 10,
-                        "AUTOCHECKBOX" | "AUTORADIOBUTTON" => 18,
-                        "GROUPBOX" => 16,
-                        _ => 0,
-                    };
-                    let lines = (height / metrics.tmHeight.max(1)).max(1);
-                    let fits = if rc.kind == "LTEXT" && lines > 1 {
-                        size(shown, Some(width)).1 <= height
-                    } else {
-                        rc.cut_on_purpose || size(shown, None).0 + taken <= width
-                    };
-                    if !fits {
-                        problems.push(format!("{} dialog {} {} '{}' ({} DLU wide): '{}'", language.code, rc.dialog, rc.kind, rc.text, rc.width, shown));
+                    metrics.tmHeight
+                };
+                // Dialog units: a quarter of the layout font's average letter across, an eighth of its
+                // height down.
+                let (letters, _) = size("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", None);
+                let base_x = (letters / 26 + 1) / 2;
+                let base_y = line_height();
+                for (index, language) in LANGUAGES.iter().enumerate() {
+                    for rc in &texts {
+                        let shown = match table(index).get(&rc.text) {
+                            Some(Entry::One(text)) if index != 0 => text.as_str(),
+                            _ => rc.text.as_str(),
+                        };
+                        let shown = &filled(shown);
+                        let setup = matches!(rc.dialog.as_str(), "110" | "111");
+                        let font = match rc.id {
+                            2002 if setup => title,
+                            1004 => title,
+                            1098 | 1902 if !setup => heading,
+                            _ if setup => layout_font,
+                            _ => body,
+                        };
+                        SelectObject(dc, HGDIOBJ(font.0));
+                        let mut metrics = TEXTMETRICW::default();
+                        let _ = GetTextMetricsW(dc, &mut metrics);
+                        let (width, height) = (rc.width * base_x / 4, rc.height * base_y / 8);
+                        // A text's line must fit the control's height (the same in every language).
+                        if index == 0 && rc.kind.ends_with("TEXT") && metrics.tmHeight > height {
+                            problems.push(format!("at {dpi} dpi: dialog {} {} '{}' ({} DLU tall: a line needs {} px, it has {})", rc.dialog, rc.kind, rc.text, rc.height, metrics.tmHeight, height));
+                        }
+                        // Room the control itself takes: a button's edges, a tick box and its gap, a list's
+                        // arrow.
+                        let taken = match rc.kind.as_str() {
+                            "PUSHBUTTON" | "DEFPUSHBUTTON" => 10,
+                            "AUTOCHECKBOX" | "AUTORADIOBUTTON" => 18,
+                            "GROUPBOX" => 16,
+                            "COMBOBOX" => 26,
+                            _ => 0,
+                        } * dpi / 96;
+                        let lines = (height / metrics.tmHeight.max(1)).max(1);
+                        let fits = if rc.kind == "LTEXT" && lines > 1 {
+                            size(shown, Some(width)).1 <= height
+                        } else {
+                            rc.cut_on_purpose || size(shown, None).0 + taken <= width
+                        };
+                        if !fits {
+                            let needs = if rc.kind == "LTEXT" && lines > 1 {
+                                format!("{} lines, not {lines}", size(shown, Some(width)).1 / metrics.tmHeight.max(1))
+                            } else {
+                                format!("{} units, not {}", ((size(shown, None).0 + taken) * 4 + base_x - 1) / base_x, rc.width)
+                            };
+                            problems.push(format!("{} at {dpi} dpi: dialog {} {} '{}' needs {needs}: '{shown}'", language.code, rc.dialog, rc.kind, rc.text));
+                        }
                     }
                 }
+                SelectObject(dc, old);
+                for font in [layout_font, body, heading, title] {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                }
+                let _ = DeleteDC(dc);
             }
-            SelectObject(dc, old);
-            for font in [layout_font, body, heading, title] {
-                let _ = DeleteObject(HGDIOBJ(font.0));
-            }
-            let _ = DeleteDC(dc);
         }
         problems.dedup();
         assert!(problems.is_empty(), "texts too long for their controls:\n  {}", problems.join("\n  "));
+    }
+
+    /// A message that says where to go ("Files > Open dock folder") or that a setting is saved
+    /// ("Start in: saved.") names it by the very words on the page, in every language.
+    #[test]
+    fn messages_name_pages_and_buttons_as_they_are_shown() {
+        let english = english::all();
+        let plain = |text: &str| text.trim_end_matches(['.', '…']).to_string();
+        let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        // The longest text of the program's that a path's step starts or ends with.
+        let longest = |step: &str, at_end: bool| {
+            let fits = |name: &&String| {
+                let name = plain(name);
+                name.chars().count() > 1 && !name.contains(['>', '{']) && if at_end { step.strip_suffix(name.as_str()).is_some_and(|rest| !word(rest.chars().last())) } else { step.strip_prefix(name.as_str()).is_some_and(|rest| !word(rest.chars().next())) }
+            };
+            english.iter().filter(|(_, other)| other.is_none()).map(|(name, _)| name).filter(fits).max_by_key(|name| name.len()).cloned()
+        };
+        let labels = rc_texts();
+        let mut named: Vec<(&String, String)> = Vec::new();
+        for key in english.keys() {
+            for (at, step) in key.match_indices(" > ") {
+                named.extend([longest(&key[..at], true), longest(&key[at + step.len()..], false)].into_iter().flatten().map(|name| (key, name)));
+            }
+            let label = key.strip_suffix(": saved.").or_else(|| key.strip_suffix(" wasn't saved. {error}"));
+            named.extend(label.filter(|label| labels.iter().any(|rc| rc.text == *label)).map(|label| (key, label.to_string())));
+        }
+        assert!(named.len() > 20, "the messages that name something were found ({})", named.len());
+        let mut problems = Vec::new();
+        for language in LANGUAGES.iter().skip(1) {
+            let entries = parse(language.source).unwrap_or_default();
+            for (key, name) in &named {
+                let Some(Entry::One(shown)) = entries.get(name) else { continue };
+                let texts: Vec<&String> = match entries.get(*key) {
+                    Some(Entry::One(text)) => vec![text],
+                    Some(Entry::Forms(forms)) => forms.iter().collect(),
+                    None => continue,
+                };
+                problems.extend(texts.iter().filter(|text| !text.to_lowercase().contains(&plain(shown).to_lowercase())).map(|text| format!("{}: '{name}' is shown as '{shown}', but a message says: '{text}'", language.code)));
+            }
+        }
+        problems.sort();
+        problems.dedup();
+        assert!(problems.is_empty(), "messages that name something by other words:\n  {}", problems.join("\n  "));
     }
 
     #[test]

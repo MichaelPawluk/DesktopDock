@@ -2,8 +2,9 @@
 //! The arithmetic lives in `layout` and `motion`, where it's unit-tested.
 
 use crate::chrome;
-use crate::config::{self, ChangeWatch, Config, DockLook, DockSettings, DockStyle, Edge, HoverGlow, ItemConfig, LaunchEffect, StayOut};
+use crate::config::{self, ChangeWatch, Config, DockLook, DockSettings, DockStyle, Edge, HoverGlow, HoverMove, HoverZoom, ItemConfig, LaunchEffect, StayOut};
 use crate::config::{Kind, View};
+use crate::effects::{self, Move, Pose};
 use crate::folder;
 use crate::skin::{self, Rgba, Skin};
 use crate::update;
@@ -12,15 +13,16 @@ use crate::hotkey;
 use crate::tray;
 use crate::home::Home;
 use crate::icons::{self, IconLoader, IconSource, IconWorker, Job, Part};
-use crate::layout::{self, DragZone, Layout};
+use crate::layout::{self, DragZone, Layout, Wave};
 use crate::motion::{self, ClickGuard, DoubleClick, Dwell, Push};
 use crate::render::Renderer;
+use crate::resize::Resize;
 use crate::drop;
 use crate::pickers::{self, Pick};
 use crate::popup;
 use crate::edit::{self, Spot};
 use crate::removed::{self, Removed};
-use crate::store::{self, Mode, Store};
+use crate::store::{self, Mode, Saves, Store};
 use crate::{launch, places, system};
 use crate::{log_info, log_warn};
 use std::cell::RefCell;
@@ -60,14 +62,14 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    ASFW_ANY, AllowSetForegroundWindow, GetMessageW, GetWindowRect, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
+    ASFW_ANY, AllowSetForegroundWindow, GetMessageW, GetWindowRect, HTCLIENT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, IDC_SIZENS, IDC_SIZEWE, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE,
     IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PBT_APMRESUMEAUTOMATIC,
     PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, PostMessageW, ENDSESSION_LOGOFF, WM_ENDSESSION,
     PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetCoalescableTimer, SetCursorPos, SetLayeredWindowAttributes, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SetCoalescableTimer, SetCursor, SetCursorPos, SetLayeredWindowAttributes, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     SetMenuDefaultItem, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
     TranslateMessage, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_CAPTURECHANGED, WM_HOTKEY, WM_INPUT, WM_MOUSEACTIVATE, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WM_CAPTURECHANGED, WM_HOTKEY, WM_INPUT, WM_MOUSEACTIVATE, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
     MF_GRAYED, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
@@ -108,6 +110,12 @@ const TIMER_FOLDER_SLOW: usize = 13;
 const TIMER_TRAY_RETRY: usize = 14;
 /// The pointer resting on a row of a folder's list (`list_point`) for Windows' menu delay.
 const TIMER_LIST_POINT: usize = 15;
+/// One-shot: Windows said the Recycle Bin changed; the dock looks at it (see `BinChecks`).
+const TIMER_BIN: usize = 16;
+/// An end of the dock let go of: how many icons that gives has been shown long enough; and the
+/// dock has settled at its new length.
+const TIMER_LENGTH_SHOWN: usize = 17;
+const TIMER_LENGTH_SETTLED: usize = 18;
 const TRAY_RETRY_MS: u32 = 2000;
 const TRAY_TRIES: u32 = 15;
 const FOLDER_SLOW_MS: u32 = 1500;
@@ -123,6 +131,12 @@ const SCROLL_GLIDE: Duration = Duration::from_millis(200);
 /// the pointer leaves (ms).
 const ARROW_GLOW_IN: u64 = 120;
 const ARROW_GLOW_OUT: u64 = 260;
+/// The dock's ends, where they can be dragged: how long the line that says so takes to come up
+/// under the pointer and to fade (ms).
+const GRIP_FADE: u64 = 140;
+/// An end let go of: how long the number of icons stays beside it, and takes to fade (ms).
+const LENGTH_SHOWN_MS: u32 = 700;
+const LENGTH_FADE: u64 = 260;
 /// One notch of the mouse wheel, as Windows counts it (WHEEL_DELTA).
 const WHEEL_NOTCH: i32 = 120;
 /// A drag held on an arrow moves the icons one along this often (the first time after this long,
@@ -272,6 +286,10 @@ const WM_APP_DESKTOP_NEWS: u32 = WM_APP + 15;
 const WM_APP_FOLDER: u32 = WM_APP + 16;
 /// The tray icon was clicked or right-clicked (see tray.rs).
 const WM_APP_TRAY: u32 = WM_APP + 17;
+/// Something went into the Recycle Bin or came out of it (see `system::BinNews`).
+const WM_APP_BIN_NEWS: u32 = WM_APP + 18;
+/// A length chosen by dragging an end of the dock is in dock.toml, or couldn't be saved.
+const WM_APP_LENGTH_SAVED: u32 = WM_APP + 19;
 /// After that news, how long the dock looks quickly for the desktop being lifted over it. News
 /// that keeps coming (no quiet second between) gets that many looks in a row, then a rest.
 const DESKTOP_WATCH_FOR: Duration = Duration::from_millis(600);
@@ -296,13 +314,32 @@ const HOTKEY_ID: i32 = 1;
 const SHAKE: Duration = Duration::from_millis(450);
 /// Zoom-size icons are made when an icon is first hovered; only this many are kept.
 const ZOOM_KEEP: usize = 6;
+/// Magnifying, the icons beside the pointer need theirs too.
+const ZOOM_KEEP_MAGNIFIED: usize = 10;
 /// The Recycle Bin is checked when the dock appears, at most this often (it may wake drives).
 const BIN_CHECK_EVERY: Duration = Duration::from_secs(10);
+/// After Windows says it changed, the dock looks this soon (so deleting several files is one
+/// look), and at most this often while the news keeps coming.
+const BIN_SETTLE: Duration = Duration::from_millis(300);
+const BIN_NEWS_EVERY: Duration = Duration::from_secs(2);
+/// Ending, the dock waits this long for a change still being saved: as long as a save waits for
+/// another window's, and a moment for its own (Windows, ending the session, gives five).
+const LAST_SAVE_WAIT: Duration = Duration::from_millis(4_500);
+/// How often in a row it's looked at again when Windows can't answer: 4 s after, then 8, 16, 32
+/// and 64.
+const BIN_RETRIES: u32 = 5;
 const BOUNCE: Duration = Duration::from_millis(700);
 /// The glow's colour when Windows doesn't say what its accent colour is: a soft blue.
 const DEFAULT_GLOW: [f32; 3] = [0.35, 0.65, 1.0];
 /// The Glow pulse launch effect: up quickly, then fading.
 const PULSE: Duration = Duration::from_millis(700);
+/// A hover movement starts once the pointer has rested on an icon this long, so passing over the
+/// dock sets nothing off.
+const MOVE_AFTER: Duration = Duration::from_millis(110);
+/// A click's movement taking over from a hover movement: that one eases out over this long.
+const MOVE_FADES: Duration = Duration::from_millis(180);
+/// How long the hover glow stays after the pointer has moved on (with `afterglow`), in ms.
+const AFTERGLOW: u64 = 1200;
 /// Windows changed its accent colour (sent to top-level windows).
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const LINGER_AT_START: Duration = Duration::from_millis(1500);
@@ -347,16 +384,48 @@ struct Item {
     /// Zoom-size icon, made on first hover (see ZOOM_KEEP).
     zoom: Option<ID2D1Bitmap>,
     zoom_requested: bool,
+    /// The icons asked for and not here yet (see `Job::ticket`). Asking again replaces the ticket,
+    /// so what comes of the older one is let go.
+    base_ticket: Option<u64>,
+    zoom_ticket: Option<u64>,
     hover_t: f32,
     bounce_start: Option<Instant>,
     /// The Glow pulse launch effect.
     pulse_start: Option<Instant>,
     /// The launch failed: a short shake.
     shake_start: Option<Instant>,
+    /// The movement it's in, from pointing at it or clicking it.
+    moving: Option<Moving>,
+    /// The one before, easing out under it since then.
+    leaving: Option<(Moving, Instant)>,
+    /// The hover glow staying on after the pointer (0 to 1).
+    after: f32,
     /// Sideways offset while it makes room for a dragged icon, in pixels.
     shift: f32,
     /// A group's items (none for anything else).
     children: Vec<Child>,
+}
+
+/// An icon's movement under way.
+#[derive(Clone, Copy)]
+struct Moving {
+    what: Move,
+    since: Instant,
+    /// From a click, not from pointing at it.
+    clicked: bool,
+}
+
+impl Moving {
+    fn pose(&self) -> Pose {
+        self.what.pose(self.since.elapsed().as_secs_f32() / self.what.lasts().as_secs_f32())
+    }
+}
+
+/// How long the pointer has rested on an icon, and whether that has moved it.
+struct Stay {
+    on: Option<usize>,
+    since: Instant,
+    moved: bool,
 }
 
 /// One of a group's items.
@@ -391,10 +460,15 @@ impl Item {
             base: None,
             zoom: None,
             zoom_requested: false,
+            base_ticket: None,
+            zoom_ticket: None,
             hover_t: 0.0,
             bounce_start: None,
             pulse_start: None,
             shake_start: None,
+            moving: None,
+            leaving: None,
+            after: 0.0,
             shift: 0.0,
             children,
         }
@@ -430,7 +504,155 @@ impl Item {
     }
 
     fn effect_running(&self) -> bool {
-        self.bounce_start.is_some() || self.pulse_start.is_some() || self.shake_start.is_some()
+        self.bounce_start.is_some() || self.pulse_start.is_some() || self.shake_start.is_some() || self.moving.is_some() || self.leaving.is_some()
+    }
+
+    /// Starts a movement. Clicked again meanwhile, it goes on; a hover movement under way eases out
+    /// as the click's begins.
+    fn start_moving(&mut self, what: Move, clicked: bool, now: Instant) {
+        if let Some(moving) = self.moving {
+            if moving.clicked || !clicked {
+                return;
+            }
+            self.leaving = Some((moving, now));
+        }
+        self.moving = Some(Moving { what, since: now, clicked });
+    }
+
+    fn stop_moving(&mut self) {
+        (self.moving, self.leaving) = (None, None);
+    }
+
+    /// How its movements have it now.
+    fn poses(&self) -> impl Iterator<Item = Pose> {
+        let left = |since: Instant| 1.0 - effects::smooth(since.elapsed().as_secs_f32() / MOVE_FADES.as_secs_f32());
+        let leaving = self.leaving.map(|(moving, since)| moving.pose().part(left(since)));
+        leaving.into_iter().chain(self.moving.map(|moving| moving.pose()))
+    }
+
+    /// How far its movements have it away from the edge, in icons.
+    fn lift(&self) -> f32 {
+        self.poses().map(|pose| pose.lift).sum()
+    }
+}
+
+/// An end of the dock being dragged, or let go of and settling (see `resize::Resize`).
+struct Resizing {
+    pull: Resize,
+    held: bool,
+    /// Where the pointer last was along the edge.
+    at: f32,
+    /// Something to draw.
+    changed: bool,
+}
+
+/// A length chosen by dragging an end, on its way into dock.toml (the dock already has it).
+struct LengthSave {
+    /// The last one asked for: what comes of it decides.
+    ticket: u64,
+    /// What dock.toml has, as far as the dock knows, and every length asked for since.
+    before: u32,
+    ours: Vec<u32>,
+}
+
+/// What came of saving a length.
+enum LengthSaved {
+    Saved(u32),
+    /// Another was chosen elsewhere (Dock settings, by hand) after the end was let go of: that
+    /// one stays.
+    Newer,
+    Failed(String),
+}
+
+impl LengthSave {
+    /// Saves `icons` at a time, chosen at `chosen`, unless dock.toml has been given another number
+    /// since that isn't one of the dock's own (`ours`).
+    fn save(store: &Store, icons: u32, chosen: SystemTime, ours: &[u32]) -> LengthSaved {
+        let mut newer = false;
+        let saved = store.edit(|doc| {
+            let there = doc.get("dock").and_then(|dock| dock.get("icons_at_a_time")).and_then(|n| n.as_integer()).unwrap_or(0);
+            let since = modified(store.config_path()).is_some_and(|at| at > chosen);
+            newer = since && !ours.iter().any(|&n| i64::from(n) == there);
+            if newer { Err(String::new()) } else { edit::set_dock(doc, "icons_at_a_time", i64::from(icons)) }
+        });
+        match saved {
+            Ok(()) => LengthSaved::Saved(icons),
+            Err(_) if newer => LengthSaved::Newer,
+            Err(why) => LengthSaved::Failed(why),
+        }
+    }
+}
+
+/// How many icons an end dragged gives ("12 at a time"), shown beside that end.
+struct LengthNote {
+    text: Vec<u16>,
+    end: layout::End,
+    /// Fading out, and how much of it still shows.
+    leaving: bool,
+    shown: f32,
+}
+
+/// When the dock looks at the Recycle Bin: as it comes out, now and then; soon after Windows says
+/// the bin changed, if the dock can be seen; one look at a time.
+#[derive(Debug, Default)]
+struct BinChecks {
+    /// When the last look began.
+    checked: Option<Instant>,
+    /// A look is under way (a sleeping drive can make one take longer than `BIN_CHECK_EVERY`).
+    checking: bool,
+    /// The bin changed since the last look began.
+    stale: bool,
+    /// `TIMER_BIN` is set.
+    waiting: bool,
+    /// Looks in a row that Windows couldn't answer.
+    failed: u32,
+}
+
+impl BinChecks {
+    /// Whether to look now, as the dock comes out or rests, or when `wait` is over.
+    fn due(&self, now: Instant) -> bool {
+        let Some(at) = self.checked else { return !self.checking };
+        let since = now.duration_since(at);
+        !self.checking && (since >= BIN_CHECK_EVERY || self.stale && (self.failed == 0 || since >= self.apart()))
+    }
+
+    /// How long until a look for a change not looked at yet; none while the dock can't be seen,
+    /// a look is under way (its end asks again) or one is coming, nor once Windows has failed to
+    /// answer `BIN_RETRIES` more times (until the bin changes, or the dock looks anyway).
+    fn wait(&self, now: Instant, seen: bool) -> Option<Duration> {
+        if !self.stale || !seen || self.checking || self.waiting || self.failed > BIN_RETRIES {
+            return None;
+        }
+        let since = self.checked.map_or(self.apart(), |at| now.duration_since(at));
+        Some(self.apart().saturating_sub(since).max(BIN_SETTLE))
+    }
+
+    /// How long looks are kept apart: longer each time Windows couldn't answer.
+    fn apart(&self) -> Duration {
+        BIN_NEWS_EVERY * 2u32.pow(self.failed.min(BIN_RETRIES))
+    }
+
+    /// The bin changed.
+    fn news(&mut self) {
+        self.stale = true;
+        self.failed = 0;
+    }
+
+    fn begin(&mut self, now: Instant) {
+        self.checked = Some(now);
+        self.checking = true;
+        self.stale = false;
+    }
+
+    /// The look is over, and Windows answered or couldn't.
+    fn done(&mut self, answered: bool) {
+        self.checking = false;
+        if answered {
+            self.failed = 0;
+        } else {
+            self.failed = self.failed.saturating_add(1);
+            self.stale = true;
+        }
     }
 }
 
@@ -458,6 +680,8 @@ pub struct Dock {
     /// Every icon's name, drawn once while names are always shown (see `names_picture`);
     /// gone when the layout changes and while the dock is out of sight.
     names: Option<Names>,
+    /// The panel, drawn once for as long as it keeps its shape and colours (see `panel_picture`).
+    panel: Option<Panel>,
     /// Windows' accent colour, brightened to glow (see `HoverGlow::Accent`).
     accent: [f32; 3],
     /// The glow's brushes, one per colour (made as needed; dropped when the layout changes).
@@ -513,6 +737,21 @@ pub struct Dock {
     arrow_glow: [f32; 2],
     /// The mouse wheel's turning not used yet (Windows counts 120 to a notch).
     wheel_rest: i32,
+    /// An end of the dock being dragged, or let go of and settling.
+    resize: Option<Resizing>,
+    /// The end under the pointer, where it can be dragged, and how far the line on each end (the
+    /// near one, then the far one) is up: 1 shown, 0 none.
+    end_hovered: Option<layout::End>,
+    end_grips: [f32; 2],
+    /// How many icons an end dragged gives, beside it.
+    length_note: Option<LengthNote>,
+    /// Changes being saved in the background.
+    saves: Saves,
+    /// The length on its way into dock.toml, if one is; what came of them; and one that's in and
+    /// is to be read back, once the dock has settled and nothing on it is in use.
+    length_save: Option<LengthSave>,
+    length_saved: Arc<Mutex<Vec<(u64, LengthSaved)>>>,
+    length_read: bool,
     /// A drag held on an arrow: since when, or when it last moved the icons along.
     drag_scrolled: Option<(layout::Arrow, Instant)>,
     tracking_mouse: bool,
@@ -572,15 +811,23 @@ pub struct Dock {
     /// Bumped on every relayout so late icon results from an older layout are ignored.
     generation: u64,
     zoom_lru: VecDeque<usize>,
+    /// Magnifying: the wave of bigger icons under the pointer.
+    wave: Wave,
+    stay: Stay,
+    /// Where the pointer last was over the dock, along it (window coordinates).
+    pointer_along: f32,
+    /// The pointer is on a separator: nothing is pointed at, but the wave goes on over it.
+    on_separator: bool,
     bin_full: bool,
-    bin_checked: Option<Instant>,
-    bin_result: Arc<Mutex<Option<bool>>>,
-    /// A Recycle Bin check is under way; another is wanted once it's done (after emptying it).
-    bin_checking: bool,
-    bin_check_again: bool,
+    bin_checks: BinChecks,
+    /// What the last look found: whether it's full, or why Windows couldn't say.
+    bin_result: Arc<Mutex<Option<Result<bool>>>>,
+    /// Hears the Recycle Bin change while there's one on the dock.
+    bin_news: Option<system::BinNews>,
     /// Process start, until every icon has arrived (for the startup-time log line).
     started: Option<Instant>,
-    pending_base: usize,
+    /// The last ticket given out (see `Item::base_ticket`).
+    tickets: u64,
     /// Items whose program is missing and couldn't be repaired (drawn dimmed).
     missing: HashSet<usize>,
     healing: bool,
@@ -923,6 +1170,107 @@ struct Strip {
     undo: Vec<u16>,
 }
 
+/// What the panel is drawn with.
+struct PanelInk {
+    g: layout::Geometry,
+    skin: skin::Skin,
+    /// The background opacity setting, 0 to 1.
+    solid: f32,
+    brush: ID2D1SolidColorBrush,
+    fill: Option<ID2D1LinearGradientBrush>,
+}
+
+impl PanelInk {
+    /// The panel from `left` to `right`: its soft shadow, fill and edges.
+    fn draw(&self, rt: &ID2D1DCRenderTarget, left: f32, right: f32) {
+        let PanelInk { g, skin, solid, brush, fill } = self;
+        let (frame, bottom, solid) = (g.frame(), g.panel_h, *solid);
+        // Hanging from the edge, the panel's edge side sits beyond the screen, so only the far
+        // corners show rounded; a floating one shows all four.
+        let floating = g.panel_top > 0.0;
+        let top = if floating { g.panel_top } else { -g.radius - g.shadow - 2.0 };
+        let round_at = |l: f32, t: f32, r: f32, b: f32, radius: f32| {
+            let (l, t, r, b) = frame.rect(l, t, r, b);
+            rounded(l, t, r, b, radius)
+        };
+        let colour = |Rgba(r, gr, b, a): Rgba, times: f32| rgba(r, gr, b, a * times);
+        unsafe {
+            // Soft shadow: 1 px rings fading out (CrystalXP's falloff, at the style's strength).
+            // The shadow, fill and edge all follow the background opacity setting.
+            let rings = if solid > 0.0 { g.shadow as i32 } else { 0 };
+            for d in 1..=rings {
+                let t = (d as f32 - 0.5) / g.shadow;
+                brush.SetColor(&rgba(0.0, 0.0, 0.0, skin.shadow * (1.0 - t) * (1.0 - t) * solid));
+                let grow = d as f32 - 0.5;
+                let ring_top = if floating { top - grow } else { top };
+                rt.DrawRoundedRectangle(
+                    &round_at(left - grow, ring_top, right + grow, bottom + grow, g.radius + grow),
+                    brush,
+                    1.0,
+                    None::<&ID2D1StrokeStyle>,
+                );
+            }
+            if let Some(fill) = fill {
+                rt.FillRoundedRectangle(&round_at(left, top, right, bottom, g.radius), fill);
+            }
+            brush.SetColor(&colour(skin.edge, solid));
+            let edge_top = if floating { top + 0.5 } else { top };
+            rt.DrawRoundedRectangle(
+                &round_at(left + 0.5, edge_top, right - 0.5, bottom - 0.5, g.radius - 0.5),
+                brush,
+                1.0,
+                None::<&ID2D1StrokeStyle>,
+            );
+            if let Some(inner) = skin.inner_edge {
+                // Glass: a fainter line just inside, so the rim catches the light.
+                brush.SetColor(&colour(inner, solid));
+                let inner_top = if floating { top + 1.5 } else { top };
+                rt.DrawRoundedRectangle(
+                    &round_at(left + 1.5, inner_top, right - 1.5, bottom - 1.5, (g.radius - 1.5).max(0.0)),
+                    brush,
+                    1.0,
+                    None::<&ID2D1StrokeStyle>,
+                );
+            }
+        }
+    }
+}
+
+/// The panel drawn once: its two ends, and between them one line as long as there's room for. It
+/// looks the same all along but at its ends, and its soft shadow is most of what drawing the dock
+/// costs. (A panel too short for its ends is drawn as it is.)
+struct Panel {
+    picture: ID2D1Bitmap,
+    /// How far its shadow reaches past it, and how long an end is, shadow included.
+    past: f32,
+    end: f32,
+    /// What it was drawn for (see `Panel::shape`); its colours come with the layout.
+    made_for: [f32; 5],
+}
+
+impl Panel {
+    fn shape(g: &layout::Geometry) -> [f32; 5] {
+        [g.panel_top, g.panel_h, g.radius, g.shadow, g.win_h as f32]
+    }
+
+    fn fits(&self, left: f32, right: f32) -> bool {
+        right - left >= 2.0 * (self.end - self.past)
+    }
+
+    /// The same as `PanelInk::draw`, to the pixel (`left` and `right` are whole pixels).
+    fn draw(&self, rt: &ID2D1DCRenderTarget, g: &layout::Geometry, left: f32, right: f32) {
+        let (from, to, end, long) = (left - self.past, right + self.past, self.end, 2.0 * self.end + 1.0);
+        let at = |from: f32, to: f32| {
+            let (l, t, r, b) = g.frame().rect(from, 0.0, to, g.win_h as f32);
+            rect(l, t, r, b)
+        };
+        for (place, part) in [((from, from + end), (0.0, end)), ((from + end, to - end), (end, end + 1.0)), ((to - end, to), (end + 1.0, long))] {
+            let (place, part) = (at(place.0, place.1), at(part.0, part.1));
+            unsafe { rt.DrawBitmap(&self.picture, Some(&place), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&part)) };
+        }
+    }
+}
+
 /// Every icon's name drawn once, side by side in one picture, each in a cell as wide as an
 /// icon's slot, on up to two lines, cut short with "…" past them (while names are always shown).
 struct Names {
@@ -1009,6 +1357,7 @@ impl Dock {
             skin: skin::skin(DockStyle::Classic, DockLook::Light, false),
             windows_dark: chrome::windows_is_dark(),
             names: None,
+            panel: None,
             accent: system::accent_colour().map_or(DEFAULT_GLOW, icons::glow_bright),
             glow_mask: None,
             tints: HashMap::new(),
@@ -1040,6 +1389,14 @@ impl Dock {
             arrow_pressed: None,
             wheel_rest: 0,
             drag_scrolled: None,
+            resize: None,
+            end_hovered: None,
+            end_grips: [0.0; 2],
+            length_note: None,
+            saves: Saves::default(),
+            length_save: None,
+            length_saved: Arc::new(Mutex::new(Vec::new())),
+            length_read: false,
             tracking_mouse: false,
             edge: Dwell::default(),
             push: Push::default(),
@@ -1070,13 +1427,16 @@ impl Dock {
             icons: None,
             generation: 0,
             zoom_lru: VecDeque::new(),
+            wave: Wave::default(),
+            stay: Stay { on: None, since: Instant::now(), moved: false },
+            pointer_along: 0.0,
+            on_separator: false,
             bin_full: false,
-            bin_checked: None,
+            bin_checks: BinChecks::default(),
             bin_result: Arc::new(Mutex::new(None)),
-            bin_checking: false,
-            bin_check_again: false,
+            bin_news: None,
             started: None,
-            pending_base: 0,
+            tickets: 0,
             missing: HashSet::new(),
             healing: false,
             safe_mode: false,
@@ -1185,6 +1545,10 @@ impl Dock {
     /// Icons stay as they are (drawn scaled if their size changed).
     fn apply_layout(&mut self) {
         self.strip = None; // its place depends on the layout
+        // And the lengths an end can be dragged to on everything below: one held is let go of.
+        if self.resize.take().is_some_and(|resize| resize.held) {
+            self.length_note = None;
+        }
         let screen = system::dock_screen(&self.settings.monitor);
         if screen.id != self.screen.id {
             let chosen = &self.settings.monitor;
@@ -1205,15 +1569,10 @@ impl Dock {
         // edge or onto a screen beyond it. Then it slides by drawing instead.
         let edge = self.settings.edge;
         self.slide_by_moving = !system::monitor_beyond(screen.monitor, edge) && system::work_reaches_edge(&screen, edge);
-        // Along the edge: the work area's span (beside any taskbar), to fit and centre in.
-        let (from, to) = if edge.is_side() { (screen.work.top, screen.work.bottom) } else { (screen.work.left, screen.work.right) };
         self.screen = screen;
-        let separators: Vec<bool> = self.items.iter().map(|item| item.cfg.is_separator()).collect();
-        // Shrink to fit the screen (or scroll), keeping a small margin at each end.
-        let margin = (8.0 * dpi as f32 / 96.0).round();
-        let max_width = (to - from) as f32 - 2.0 * margin;
+        let (from, to) = self.span();
         let was = (self.layout.geo.edge, self.layout.geo.icon, self.layout.geo.scale, self.layout.geo.panel_w);
-        self.layout = layout::compute(&self.settings, &separators, dpi, Some(max_width));
+        self.layout = self.with_plan(|plan| plan.lay_out(plan.at_rest(), None));
         // Scrolling, the icons stay where they were left (at rest, within what there is now), unless
         // the dock moved to another edge or screen or its icons changed size: then from the start.
         let g = self.layout.geo;
@@ -1224,7 +1583,7 @@ impl Dock {
         self.scroll_shown = self.scroll_target;
         self.scroll_since = None;
         self.layout.set_offset(self.scroll_shown);
-        self.win_x = self.layout.window_x(from, to);
+        self.place_window(self.layout.window_x(from, to));
         let g = self.layout.geo;
 
         unsafe {
@@ -1292,7 +1651,7 @@ impl Dock {
             // The style's colours (see `skin`), and its fill from the panel's top (the screen edge,
             // unless it floats) to its bottom, at the background opacity setting.
             self.skin = skin::skin(self.settings.style, self.settings.look, self.windows_dark);
-            self.names = None;
+            (self.names, self.panel) = (None, None);
             // (The name pointed at, laid out and measured in the formats made above: again.)
             *self.label_layout.get_mut() = None;
             *self.label_width.get_mut() = None;
@@ -1320,10 +1679,9 @@ impl Dock {
                 })
                 .ok();
 
-            // Scrolling: the arrows' glows and chevrons, made here once rather than for every
-            // frame (see `draw`).
+            // Scrolling: the arrows' glows (and chevrons, below), made here once rather than for
+            // every frame (see `draw`).
             self.arrow_glows = [None, None];
-            self.chevrons = [None, None];
             if let Some(s) = self.layout.scroll {
                 let frame = g.frame();
                 let arrows = [layout::Arrow::Back, layout::Arrow::Forward];
@@ -1348,22 +1706,59 @@ impl Dock {
                         *glow = rt.CreateLinearGradientBrush(&line, None, &collection).ok();
                     }
                 }
-                // A chevron at each end (‹ › along the dock, up and down on a side).
-                let inset = (4.0 * g.scale).round();
-                let cv = g.pad_top + g.icon / 2.0;
-                let tall = (g.icon * 0.8).min(g.panel_h - g.panel_top - 2.0 * inset);
-                let half = (g.icon * 0.12).max(5.0 * g.scale).min(tall * 0.3);
-                let point = |u: f32, v: f32| {
-                    let (x, y, _, _) = frame.rect(u, v, u, v);
-                    Vector2 { X: x, Y: y }
-                };
-                for (chevron, arrow) in self.chevrons.iter_mut().zip(arrows) {
-                    let Some((from, to)) = self.layout.arrow_span(arrow) else { continue };
-                    let cu = (from + to) / 2.0;
-                    let reach = half * 0.5 * if arrow == layout::Arrow::Back { -1.0 } else { 1.0 };
-                    *chevron = self.renderer.polyline(&[point(cu - reach, cv - half), point(cu + reach, cv), point(cu - reach, cv + half)]);
-                }
             }
+        }
+        self.make_chevrons();
+    }
+
+    /// Along the edge: the work area's span (beside any taskbar), to fit and centre in.
+    fn span(&self) -> (i32, i32) {
+        let work = self.screen.work;
+        if self.settings.edge.is_side() { (work.top, work.bottom) } else { (work.left, work.right) }
+    }
+
+    /// The window starts here along the edge now; what's under the pointer stays where it is on the
+    /// screen.
+    fn place_window(&mut self, win_x: i32) {
+        self.wave.at += (self.win_x - win_x) as f32;
+        self.win_x = win_x;
+    }
+
+    /// Where the panel may reach on the screen, in window coordinates along the edge (keeping a
+    /// small margin at each end, as its length does).
+    fn room(&self) -> (f32, f32) {
+        let (from, to) = self.span();
+        let margin = (8.0 * self.layout.geo.scale).round();
+        ((from - self.win_x) as f32 + margin, (to - self.win_x) as f32 - margin)
+    }
+
+    /// What the dock's length depends on now, on the screen it's on (keeping a small margin at
+    /// each end of it).
+    fn with_plan<R>(&self, f: impl FnOnce(&layout::Plan) -> R) -> R {
+        let separators: Vec<bool> = self.items.iter().map(|item| item.cfg.is_separator()).collect();
+        let (from, to) = self.span();
+        let margin = (8.0 * self.dpi as f32 / 96.0).round();
+        f(&layout::Plan::new(&self.settings, &separators, self.dpi, Some((to - from) as f32 - 2.0 * margin)))
+    }
+
+    /// Scrolling, a chevron at each end (‹ › along the dock, up and down on a side).
+    fn make_chevrons(&mut self) {
+        self.chevrons = [None, None];
+        let g = self.layout.geo;
+        let frame = g.frame();
+        let inset = (4.0 * g.scale).round();
+        let cv = g.pad_top + g.icon / 2.0;
+        let tall = (g.icon * 0.8).min(g.panel_h - g.panel_top - 2.0 * inset);
+        let half = (g.icon * 0.12).max(5.0 * g.scale).min(tall * 0.3);
+        let point = |u: f32, v: f32| {
+            let (x, y, _, _) = frame.rect(u, v, u, v);
+            Vector2 { X: x, Y: y }
+        };
+        for (chevron, arrow) in self.chevrons.iter_mut().zip([layout::Arrow::Back, layout::Arrow::Forward]) {
+            let Some((from, to)) = self.layout.arrow_span(arrow) else { continue };
+            let cu = (from + to) / 2.0;
+            let reach = half * 0.5 * if arrow == layout::Arrow::Back { -1.0 } else { 1.0 };
+            *chevron = self.renderer.polyline(&[point(cu - reach, cv - half), point(cu + reach, cv), point(cu - reach, cv + half)]);
         }
     }
 
@@ -1382,7 +1777,6 @@ impl Dock {
     fn load_icons(&mut self, mut previous: HashMap<(Vec<IconSource>, u32), ID2D1Bitmap>) {
         self.generation += 1;
         self.zoom_lru.clear();
-        self.pending_base = 0;
         let g = self.layout.geo;
         let (base_px, zoom_px) = (g.icon as u32, g.hover_icon as u32);
         let preview_px = (g.hover_icon.max(g.icon) * PREVIEW_FRACTION).round().max(8.0) as u32;
@@ -1391,6 +1785,7 @@ impl Dock {
         for (index, item) in self.items.iter_mut().enumerate() {
             item.zoom = None;
             item.zoom_requested = false;
+            (item.base_ticket, item.zoom_ticket) = (None, None);
             if item.cfg.is_separator() {
                 continue;
             }
@@ -1421,7 +1816,7 @@ impl Dock {
                     }
                     match (&self.icons, &direct) {
                         (Some(worker), _) => {
-                            worker.request(Job { generation: self.generation, item: index, size, part, sources: child.sources.clone(), also: None })
+                            worker.request(Job { generation: self.generation, item: index, size, part, sources: child.sources.clone(), also: None, ticket: 0 })
                         }
                         (None, Some(loader)) => {
                             let pixels = loader.load(&child.sources, size);
@@ -1456,7 +1851,8 @@ impl Dock {
             item.base = stand_in.and_then(|key| previous.remove(&key));
             match (&self.icons, &direct) {
                 (Some(worker), _) => {
-                    self.pending_base += 1;
+                    self.tickets += 1;
+                    item.base_ticket = Some(self.tickets);
                     worker.request(Job {
                         generation: self.generation,
                         item: index,
@@ -1464,6 +1860,7 @@ impl Dock {
                         part: Part::Base,
                         sources: item.sources.clone(),
                         also: (zoom_px > base_px).then_some(zoom_px), // the hover size, made in the same go
+                        ticket: self.tickets,
                     })
                 }
                 (None, Some(loader)) => {
@@ -1486,6 +1883,7 @@ impl Dock {
     /// Takes finished icons from the worker and puts them on the dock.
     fn receive_icons(&mut self) {
         self.receive_folder_icons();
+        let zooms_kept = if self.magnifies() { ZOOM_KEEP_MAGNIFIED } else { ZOOM_KEEP };
         let Some(worker) = &self.icons else { return };
         let done: Vec<icons::Done> = worker.done.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
         let mut changed = false;
@@ -1493,6 +1891,20 @@ impl Dock {
         for result in done {
             if result.generation != self.generation || result.item >= self.items.len() {
                 continue; // from an older layout
+            }
+            // An icon asked for again since (the Recycle Bin filled up, say): only the last one
+            // asked for counts, whichever comes first.
+            let item = &mut self.items[result.item];
+            let awaited = match result.part {
+                Part::Base => Some(&mut item.base_ticket),
+                Part::Zoom => Some(&mut item.zoom_ticket),
+                Part::Child(_) | Part::Preview(_) => None,
+            };
+            if let Some(ticket) = awaited {
+                if *ticket != Some(result.ticket) {
+                    continue;
+                }
+                *ticket = None;
             }
             // An icon's main colour, for the glow (from the dock-size icons, not the zoom ones).
             if result.part != Part::Zoom {
@@ -1512,7 +1924,7 @@ impl Dock {
                 item.zoom = bitmap;
                 self.zoom_lru.retain(|&i| i != result.item);
                 self.zoom_lru.push_back(result.item);
-                while self.zoom_lru.len() > ZOOM_KEEP {
+                while self.zoom_lru.len() > zooms_kept {
                     if let Some(oldest) = self.zoom_lru.pop_front() {
                         self.items[oldest].zoom = None;
                         self.items[oldest].zoom_requested = false;
@@ -1531,10 +1943,7 @@ impl Dock {
                             child.preview = bitmap;
                         }
                     }
-                    _ => {
-                        item.base = bitmap;
-                        self.pending_base = self.pending_base.saturating_sub(1);
-                    }
+                    _ => item.base = bitmap,
                 }
             }
             changed = true;
@@ -1542,7 +1951,7 @@ impl Dock {
         if popup_changed {
             self.render_popup();
         }
-        if self.pending_base == 0 {
+        if !self.icons_coming() {
             if let Some(started) = self.started.take() {
                 log_info!("all icons loaded {} ms after start", started.elapsed().as_millis());
             }
@@ -1555,6 +1964,11 @@ impl Dock {
         }
     }
 
+    /// Whether an icon for the dock itself (not a bigger one, nor a pop-up's) is still on its way.
+    fn icons_coming(&self) -> bool {
+        self.items.iter().any(|item| item.base_ticket.is_some())
+    }
+
     /// Asks for the zoom-size icon the first time an item is hovered.
     fn request_zoom(&mut self, index: usize) {
         let zoom_px = self.layout.geo.hover_icon as u32;
@@ -1564,27 +1978,32 @@ impl Dock {
         }
         if let Some(worker) = &self.icons {
             item.zoom_requested = true;
-            worker.request(Job { generation: self.generation, item: index, size: zoom_px, part: Part::Zoom, sources: item.sources.clone(), also: None });
+            self.tickets += 1;
+            item.zoom_ticket = Some(self.tickets);
+            worker.request(Job { generation: self.generation, item: index, size: zoom_px, part: Part::Zoom, sources: item.sources.clone(), also: None, ticket: self.tickets });
         }
+    }
+
+    /// The Recycle Bin is on the dock, and may be looked at (not in safe mode).
+    fn shows_bin(&self) -> bool {
+        !self.safe_mode && self.items.iter().any(|item| item.cfg.kind == Kind::RecycleBin)
     }
 
     /// Checks whether the Recycle Bin has anything in it, off the UI thread and at most every
     /// few seconds, so drives that are asleep aren't woken more than needed.
     fn check_recycle_bin(&mut self) {
-        let has_bin = self.items.iter().any(|item| item.cfg.kind == Kind::RecycleBin);
-        // One check at a time: a sleeping drive can make one take longer than BIN_CHECK_EVERY.
-        if !has_bin || self.safe_mode || self.bin_checking || self.bin_checked.is_some_and(|at| at.elapsed() < BIN_CHECK_EVERY) {
+        let now = Instant::now();
+        let Some(hwnd) = self.hwnd else { return };
+        if !self.shows_bin() || !self.bin_checks.due(now) {
             return;
         }
-        self.bin_checked = Some(Instant::now());
-        self.bin_checking = true;
-        let Some(hwnd) = self.hwnd else { return };
+        self.bin_checks.begin(now);
         let result = self.bin_result.clone();
         let hwnd_value = hwnd.0 as isize;
         std::thread::spawn(move || {
             let started = Instant::now();
             let mut info = SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-            let full = unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.is_ok() && info.i64NumItems > 0;
+            let full = unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.map(|()| info.i64NumItems > 0);
             let took = started.elapsed();
             if took > Duration::from_millis(500) {
                 log_info!("Recycle Bin check took {} ms (a drive may have been asleep)", took.as_millis());
@@ -1596,6 +2015,24 @@ impl Dock {
                 let _ = PostMessageW(Some(HWND(hwnd_value as *mut std::ffi::c_void)), WM_APP_BIN, WPARAM(0), LPARAM(0));
             }
         });
+    }
+
+    /// Hears the Recycle Bin change while there's one on the dock, and not otherwise.
+    fn watch_bin(&mut self) {
+        if !self.shows_bin() {
+            self.bin_news = None;
+        } else if self.bin_news.is_none() {
+            self.bin_news = self.hwnd.and_then(|hwnd| system::BinNews::start(hwnd, WM_APP_BIN_NEWS));
+        }
+    }
+
+    /// The Recycle Bin changed since it was last looked at: looks again in a moment, if the dock
+    /// can be seen (a hidden one looks as it comes out).
+    fn schedule_bin_check(&mut self) {
+        if let Some(wait) = self.bin_checks.wait(Instant::now(), self.window_visible) {
+            self.bin_checks.waiting = true;
+            self.start_timer(TIMER_BIN, wait.as_millis() as u32);
+        }
     }
 
     /// Checks items for programs that moved (e.g. an app update) on a worker thread, repairs
@@ -1656,7 +2093,7 @@ impl Dock {
     /// doing is interrupted.
     fn recheck_missing(&mut self, force: bool) {
         let Some(hwnd) = self.hwnd else { return };
-        if self.safe_mode || self.mode != Mode::Normal || self.missing_checking || self.refresh_on_hide || self.pending_base > 0 {
+        if self.safe_mode || self.mode != Mode::Normal || self.missing_checking || self.refresh_on_hide || self.icons_coming() {
             return;
         }
         if !force && self.missing_checked.is_some_and(|at| at.elapsed() < MISSING_RECHECK_EVERY) {
@@ -1952,6 +2389,22 @@ impl Dock {
                 arrow(layout::Arrow::Forward),
             )
         });
+        // The dock's ends on the screen, whether they can be dragged, and one being dragged (or
+        // settling) with what it says.
+        let length = {
+            let end = |at: f32| out_rect(at - 1.0, g.panel_top, at + 1.0, g.panel_h);
+            let word = |end: layout::End| if end == layout::End::Near { r#""near""# } else { r#""far""# };
+            format!(
+                r#"{{"resizable":{},"near":{},"far":{},"hovered":{},"held":{},"settling":{},"note":{}}}"#,
+                self.can_resize(),
+                end(g.panel_left),
+                end(g.panel_left + g.panel_w),
+                self.end_hovered.map_or("null", word),
+                self.resize.as_ref().filter(|resize| resize.held).map_or("null", |resize| word(resize.pull.end)),
+                self.resize.as_ref().is_some_and(|resize| !resize.held),
+                self.length_note.as_ref().map_or("null".to_string(), |note| json_text(&String::from_utf16_lossy(&note.text))),
+            )
+        };
         let strip = self.strip.as_ref().map_or("null".to_string(), |strip| {
             let on_screen = |r: &D2D_RECT_F| json_rect(out_x + r.left, out_y + r.top, out_x + r.right, out_y + r.bottom);
             format!(
@@ -1966,9 +2419,9 @@ impl Dock {
                 r#"{{"window":{{"rect":{},"visible":{},"reveal":{:.3},"reveal_target":{:.3}}},"#,
                 r#""mode":"{:?}","safe_mode":{},"locked":{},"bin_full":{},"menu_open":{},"dragging":{},"picking":{},"hovered":{},"hint":{},"#,
                 r#""hotkey":{},"hotkey_registered":{},"tray":{},"screen":{{"id":{},"number":{},"main":{},"dpi":{}}},"#,
-                r#""settings":{{"icon_size":{},"zoom_size":{},"zoom_ms":{},"spacing":{},"popup_delay_ms":{},"hide_delay_ms":{},"slide_in_ms":{},"slide_out_ms":{},"show_labels":{},"always_show_labels":{},"label_size":{},"background_opacity":{},"icon_opacity":{},"launch_effect":"{:?}","look":"{:?}","style":"{:?}","hover_glow":"{:?}","monitor":{},"auto_hide":{},"stay_out":"{:?}","edge":"{:?}","double_click":{},"overflow":"{:?}"}},"resting":{},"lowered":{},"poll_ms":{},"reveal_point":{{"x":{},"y":{}}},"push":{{"shared":{},"listening":{},"pointer_pushes":{}}},"#,
+                r#""settings":{{"icon_size":{},"zoom_size":{},"zoom_ms":{},"spacing":{},"popup_delay_ms":{},"hide_delay_ms":{},"slide_in_ms":{},"slide_out_ms":{},"show_labels":{},"always_show_labels":{},"label_size":{},"background_opacity":{},"icon_opacity":{},"launch_effect":"{:?}","hover_zoom":"{:?}","hover_move":"{:?}","look":"{:?}","style":"{:?}","hover_glow":"{:?}","afterglow":{},"monitor":{},"auto_hide":{},"stay_out":"{:?}","edge":"{:?}","double_click":{},"overflow":"{:?}","icons_at_a_time":{},"drag_to_resize":{}}},"resting":{},"lowered":{},"poll_ms":{},"reveal_point":{{"x":{},"y":{}}},"push":{{"shared":{},"listening":{},"pointer_pushes":{}}},"#,
                 r#""pixels":{{"scale":{},"icon":{},"zoom":{},"gap":{},"panel":{},"panel_top":{},"radius":{}}},"windows_dark":{},"#,
-                r#""undo":{},"strip":{},"drag":{},"group":{},"scroll":{},"items":[{}]}}"#,
+                r#""undo":{},"strip":{},"drag":{},"group":{},"scroll":{},"length":{},"items":[{}]}}"#,
             ),
             json_rect(window.left as f32, window.top as f32, window.right as f32, window.bottom as f32),
             self.window_visible,
@@ -2010,15 +2463,20 @@ impl Dock {
             s.background_opacity,
             s.icon_opacity,
             s.launch_effect,
+            s.hover_zoom,
+            s.hover_move,
             s.look,
             s.style,
             s.hover_glow,
+            s.afterglow,
             json_text(&s.monitor),
             s.auto_hide,
             s.stay_out,
             s.edge,
             s.double_click,
             s.overflow,
+            s.icons_at_a_time,
+            s.drag_to_resize,
             self.resting,
             self.lowered,
             self.poll_ms,
@@ -2040,34 +2498,57 @@ impl Dock {
             drag,
             group,
             scroll,
+            length,
             items.join(","),
         )
     }
 
-    /// The Recycle Bin check finished: switch its icon between empty and full.
+    /// The Recycle Bin check finished: switch its icon between empty and full. When Windows
+    /// couldn't say, it stays as it is and is looked at again in a while.
     fn receive_bin_state(&mut self) {
-        self.bin_checking = false;
-        if std::mem::take(&mut self.bin_check_again) {
-            self.bin_checked = None;
-            self.check_recycle_bin();
-        }
-        let Some(full) = self.bin_result.lock().ok().and_then(|mut slot| slot.take()) else { return };
+        let found = self.bin_result.lock().ok().and_then(|mut slot| slot.take());
+        self.bin_checks.done(!matches!(found, Some(Err(_))));
+        self.schedule_bin_check(); // it changed again meanwhile, or there was no answer
+        let full = match found {
+            Some(Ok(full)) => full,
+            Some(Err(e)) => {
+                if self.bin_checks.failed == 1 {
+                    log_info!("Windows couldn't say what's in the Recycle Bin ({e}); its icon stays as it is");
+                }
+                return;
+            }
+            None => return,
+        };
         if full == self.bin_full {
             return;
         }
         self.bin_full = full;
         log_info!("Recycle Bin is {}", if full { "full" } else { "empty" });
-        let base_px = self.layout.geo.icon as u32;
-        for (index, item) in self.items.iter_mut().enumerate() {
+        let (base_px, zoom_px) = (self.layout.geo.icon as u32, self.layout.geo.hover_icon as u32);
+        for index in 0..self.items.len() {
+            let item = &mut self.items[index];
             if item.cfg.kind != Kind::RecycleBin {
                 continue;
             }
             item.sources = icons::sources_for(&resolved(&self.home, &item.cfg), full);
-            item.zoom = None;
-            item.zoom_requested = false;
+            let bigger = std::mem::take(&mut item.zoom_requested);
+            (item.zoom, item.zoom_ticket) = (None, None);
+            self.zoom_lru.retain(|&i| i != index);
             if let Some(worker) = &self.icons {
-                let zoom_px = self.layout.geo.hover_icon as u32;
-                worker.request(Job { generation: self.generation, item: index, size: base_px, part: Part::Base, sources: item.sources.clone(), also: Some(zoom_px) });
+                self.tickets += 1;
+                item.base_ticket = Some(self.tickets);
+                worker.request(Job {
+                    generation: self.generation,
+                    item: index,
+                    size: base_px,
+                    part: Part::Base,
+                    sources: item.sources.clone(),
+                    also: (zoom_px > base_px).then_some(zoom_px),
+                    ticket: self.tickets,
+                });
+            }
+            if bigger {
+                self.request_zoom(index); // the pointer may still be on it
             }
         }
     }
@@ -2147,6 +2628,14 @@ impl Dock {
         let checking_was = self.settings.check_updates;
         let staying_was = (self.settings.auto_hide, self.settings.stay_out);
         self.settings = config.dock;
+        self.length_read = false;
+        if let Some(save) = &mut self.length_save {
+            // An end was dragged and that isn't in the file yet: it's still what was chosen last.
+            if !save.ours.contains(&self.settings.icons_at_a_time) {
+                save.before = self.settings.icons_at_a_time;
+            }
+            self.settings.icons_at_a_time = save.ours.last().copied().unwrap_or(save.before);
+        }
         crate::text::use_setting(&self.settings.language); // (its menus and messages: from now on)
         self.apply_hotkey();
         self.apply_tray();
@@ -2155,6 +2644,7 @@ impl Dock {
         }
         let before: Vec<ItemKey> = self.items.iter().map(|item| item_key(&item.cfg)).collect();
         self.items = config.items.into_iter().map(Item::new).collect();
+        self.watch_bin();
         let changed = changed_item(&before, &self.items.iter().map(|item| item_key(&item.cfg)).collect::<Vec<_>>());
         self.hovered = None;
         self.pressed = None;
@@ -2335,7 +2825,8 @@ impl Dock {
             self.end_press(); // the item went away (a reload): let go of the mouse
             return;
         };
-        let (x, y, size) = layout::icon_rect(&g, slot, item.hover_t, 0.0);
+        let swell = self.layout.swell(self.wave, self.room());
+        let (x, y, size) = self.icon_place(slot, swell.as_ref(), 0.0);
         // The icon's top-left corner on the screen, wherever the dock's edge is.
         let offset = self.content_offset();
         let (icon_left, icon_top, _, _) = g.frame().rect(x, y + offset, x + size, y + size + offset);
@@ -2989,10 +3480,10 @@ impl Dock {
     }
 
     /// The one rule for the mouse: the dock holds it only while a press or a drag of one of its
-    /// icons is in progress. Checked after every mouse message and on every poll, so the dock can
-    /// never keep the mouse by mistake (every click elsewhere would go to the dock).
+    /// icons, or of one of its ends, is in progress. Checked after every mouse message and on every
+    /// poll, so the dock can never keep the mouse by mistake (every click elsewhere would go to it).
     fn sync_capture(&self) {
-        if self.press.is_some() || self.child_press.is_some() || self.drag.is_some() {
+        if self.press.is_some() || self.child_press.is_some() || self.drag.is_some() || self.holds_end() {
             return;
         }
         unsafe {
@@ -3253,6 +3744,15 @@ impl Dock {
     /// Reloads dock.toml once a new save has stayed unchanged for a moment (an editor may still
     /// be writing it at first sight). Returns an error message for the caller to show.
     fn check_config_now(&mut self) -> Option<String> {
+        if self.resize.is_some() || self.length_save.is_some() {
+            // Not while an end is dragged or settling, or its length is being saved (the file
+            // changes then, and not by hand): in a moment.
+            self.start_timer(TIMER_CONFIG, CONFIG_SETTLE_MS);
+            return None;
+        }
+        if self.length_read {
+            return self.read_length_back();
+        }
         let store = self.store.clone()?;
         let Some(stamp) = modified(store.config_path()) else {
             self.config_missing(&store);
@@ -3945,7 +4445,7 @@ impl Dock {
         let size = if view == View::List { (popup::LIST_ICON * self.layout.geo.scale).round() as u32 } else { self.layout.geo.icon as u32 };
         if let Some(worker) = self.folder_icon_worker() {
             for (k, sources) in asks.iter().cloned() {
-                worker.request(Job { generation: listing, item: index, size, part: Part::Child(k), sources, also: None });
+                worker.request(Job { generation: listing, item: index, size, part: Part::Child(k), sources, also: None, ticket: 0 });
             }
         }
         let Some(item) = self.items.get_mut(index) else { return };
@@ -4167,7 +4667,7 @@ impl Dock {
         let size = (popup::LIST_ICON * self.layout.geo.scale).round() as u32;
         if let Some(worker) = self.folder_icon_worker() {
             for (k, sources) in asks {
-                worker.request(Job { generation: wait.id, item: index, size, part: Part::Child(k), sources, also: None });
+                worker.request(Job { generation: wait.id, item: index, size, part: Part::Child(k), sources, also: None, ticket: 0 });
             }
         }
         let name_w = self.widest_row_name(&children);
@@ -5120,6 +5620,14 @@ impl Dock {
         // Never keep the mouse while out of sight.
         self.end_press();
         self.cancel_drag();
+        if self.resize.is_some() {
+            self.apply_layout(); // as the settings have it
+            self.sync_capture();
+            if self.length_read {
+                self.start_timer(TIMER_CONFIG, CONFIG_SETTLE_MS); // (it had yet to settle)
+            }
+        }
+        (self.end_hovered, self.end_grips, self.length_note) = (None, [0.0; 2], None);
         self.incoming = None;
         if let Some(hwnd) = self.hwnd {
             unsafe {
@@ -5137,7 +5645,10 @@ impl Dock {
             item.bounce_start = None;
             item.pulse_start = None;
             item.shake_start = None;
+            item.stop_moving();
+            item.after = 0.0;
         }
+        (self.wave.level, self.on_separator, self.stay.on) = (0.0, false, None);
         self.refresh_hidden();
         self.tidy_hidden();
     }
@@ -5165,11 +5676,12 @@ impl Dock {
         let place = self.place();
         // Safety net: the dock thinks a press or a drag is going on, but the button is up (its
         // release never reached the dock). Let go of the mouse, so nothing else is blocked.
-        if (self.press.is_some() || self.child_press.is_some() || self.drag.is_some()) && !system::primary_button_down() {
+        if (self.press.is_some() || self.child_press.is_some() || self.drag.is_some() || self.holds_end()) && !system::primary_button_down() {
             if now.duration_since(*self.button_up_since.get_or_insert(now)) >= MISSED_RELEASE_AFTER {
                 log_warn!("missed a button release; letting go of the mouse");
                 self.button_up_since = None;
                 self.child_press = None;
+                self.let_go_of_end(false);
                 self.end_press();
                 self.cancel_drag();
             }
@@ -5237,7 +5749,7 @@ impl Dock {
             if self.drop_zone_shown && !system::mouse_buttons_down() {
                 self.set_drop_zone(false);
             }
-            let busy = self.menu_open || self.drag.is_some() || self.press.is_some() || self.child_press.is_some() || self.incoming.is_some() || self.group.is_some();
+            let busy = self.in_use();
             // (Staying out and resting, it looks for a full-screen program once a second, not at
             // every check: it's out for hours.)
             let resting = self.stays_out() && self.resting;
@@ -5298,6 +5810,9 @@ impl Dock {
             if self.drag.is_some() {
                 self.update_drag();
             }
+            if self.holds_end() {
+                self.pull_end(); // (Esc, with the pointer still)
+            }
             if over {
                 self.linger_until = None; // from now on it goes when the pointer does
             }
@@ -5333,7 +5848,7 @@ impl Dock {
             // hidden.)
             let near = self.layout.near_edge(&place, pt.x, pt.y);
             let close = near && (!place.shared() || push_zone);
-            self.set_poll(if self.drag.is_some() || lingering {
+            self.set_poll(if self.drag.is_some() || self.holds_end() || lingering {
                 16
             } else if self.group.is_some() {
                 25
@@ -5510,7 +6025,9 @@ impl Dock {
             self.show(); // pointer came back while the dock was sliding away
         }
         self.leave.reset();
-        let hovered = self.layout.hit_test(x, y);
+        // On an end that can be dragged: that, and nothing else under the pointer.
+        self.end_hovered = self.end_under(x, y);
+        let hovered = self.layout.hit_test(x, y).filter(|_| self.end_hovered.is_none());
         if hovered != self.hovered {
             if let Some(index) = hovered {
                 self.request_zoom(index);
@@ -5521,14 +6038,316 @@ impl Dock {
             }
         }
         self.hovered = hovered;
+        self.pointer_along = x;
+        self.on_separator = hovered.is_none() && self.end_hovered.is_none() && self.layout.separator_at(x, y).is_some();
         // Scrolling: the arrow under the pointer lights up.
-        let arrow = self.layout.arrow_at(x, y);
+        let arrow = self.layout.arrow_at(x, y).filter(|_| self.end_hovered.is_none());
         if arrow != self.arrow_hovered {
             self.arrow_hovered = arrow;
             if self.window_visible {
                 self.render();
             }
         }
+    }
+
+    // ---- Dragging an end of the dock --------------------------------------------------------------
+
+    /// The end of the dock at a point (along, away), where dragging it would change its length: not
+    /// with that turned off (Dock settings > Screen), nor while the icons are locked, nor with too
+    /// few icons for another length.
+    fn end_under(&self, x: f32, y: f32) -> Option<layout::End> {
+        let end = self.layout.end_at(x, y)?;
+        (self.reveal_target == 1.0 && self.can_resize()).then_some(end)
+    }
+
+    fn can_resize(&self) -> bool {
+        self.settings.drag_to_resize && !self.settings.locked && self.editable().is_ok() && self.with_plan(|plan| plan.rests().len() > 1)
+    }
+
+    fn holds_end(&self) -> bool {
+        self.resize.as_ref().is_some_and(|resize| resize.held)
+    }
+
+    /// The pointer is on an end that can be dragged, or dragging one: the pointer says so.
+    fn points_at_end(&self) -> bool {
+        if self.holds_end() {
+            return true;
+        }
+        if self.press.is_some() || self.drag.is_some() || self.incoming.is_some() {
+            return false;
+        }
+        system::cursor_pos().is_some_and(|pt| {
+            let (along, away) = self.from_screen(pt.x, pt.y);
+            self.end_under(along, away).is_some()
+        })
+    }
+
+    /// The pointer as Windows shows it on a window's edge: ↔, or ↕ on a side.
+    fn set_end_cursor(&self) {
+        let shape = if self.settings.edge.is_side() { IDC_SIZENS } else { IDC_SIZEWE };
+        unsafe {
+            if let Ok(cursor) = LoadCursorW(None, shape) {
+                SetCursor(Some(cursor));
+            }
+        }
+    }
+
+    /// Where a point on the screen is along the dock's edge.
+    fn along_edge(&self, pt: POINT) -> f32 {
+        if self.settings.edge.is_side() { pt.y as f32 } else { pt.x as f32 }
+    }
+
+    /// The button went down on an end of the dock.
+    fn take_end(&mut self, end: layout::End) {
+        let (Some(pt), Some(hwnd)) = (system::cursor_pos(), self.hwnd) else { return };
+        let (along, offset, still, scale) = (self.along_edge(pt), self.scroll_target, self.reduced_motion, self.layout.geo.scale);
+        let Some(pull) = self.with_plan(|plan| Resize::new(plan, end, along, plan.at_rest(), offset, still, scale)) else { return };
+        self.close_group("an end of the dock taken hold of");
+        self.note_press(None);
+        (self.hovered, self.pressed) = (None, None);
+        (self.arrow_hovered, self.arrow_pressed) = (None, None);
+        self.end_hovered = Some(end);
+        self.length_note = None;
+        self.stop_timer(TIMER_LENGTH_SHOWN);
+        self.resize = Some(Resizing { pull, held: true, at: along, changed: false });
+        // Holds on to the mouse while the button is down, as a drag of an icon does.
+        unsafe {
+            SetCapture(hwnd);
+        }
+        self.set_end_cursor();
+        system::forget_escape(); // only an Esc from now on puts it back
+        self.set_poll(16);
+        self.render();
+    }
+
+    /// The end follows the pointer (drawn in the next frame).
+    fn pull_end(&mut self) {
+        if system::escape_pressed() {
+            self.let_go_of_end(false);
+            return;
+        }
+        let Some(along) = system::cursor_pos().map(|pt| self.along_edge(pt)) else { return };
+        let Some(resize) = self.resize.as_mut().filter(|resize| resize.held && resize.at != along) else { return };
+        resize.at = along;
+        let another = resize.pull.pull(along, Instant::now());
+        let (Some(rest), end) = (resize.pull.picked(), resize.pull.end) else { return };
+        resize.changed = true;
+        // (Both are where the layout before put them.)
+        self.scroll_since = None;
+        self.strip = None;
+        if another {
+            let text = match rest.icons {
+                0 if rest.arrows => tr!("As many as fit").to_string(),
+                0 => tr!("All icons").to_string(),
+                icons => tr!("{count} at a time", count = icons),
+            };
+            self.length_note = Some(LengthNote { text: text.encode_utf16().collect(), end, leaving: false, shown: 1.0 });
+        }
+    }
+
+    /// The end is let go of: the dock settles on the nearest whole number of icons, and that's
+    /// saved in the background (`receive_length_saves` hears what came of it). `keep` false (Esc, a right-click, or Windows taking the mouse away): back as it was.
+    fn let_go_of_end(&mut self, keep: bool) -> Option<Action> {
+        let keep = keep && !system::escape_pressed();
+        let resize = self.resize.as_mut().filter(|resize| resize.held)?;
+        resize.held = false;
+        let Some(rest) = resize.pull.picked() else {
+            self.resize = None; // pressed, never moved
+            return None;
+        };
+        let mut chosen = (keep && resize.pull.changed()).then_some(rest);
+        let mut failed = None;
+        if let Some(rest) = chosen {
+            match self.save_length(rest.icons) {
+                Ok(()) => self.settings.icons_at_a_time = rest.icons,
+                Err(e) => (chosen, failed) = (None, Some(Action::Error(e))),
+            }
+        } else {
+            log_info!("an end of the dock let go of: as long as it was");
+        }
+        let offset = self.resize.as_ref()?.pull.settled_offset(chosen);
+        let (pose, offset) = self.with_plan(|plan| {
+            let pose = plan.at_rest();
+            (pose, plan.lay_out(pose, None).nearest(offset))
+        });
+        let now = Instant::now();
+        if let Some(resize) = &mut self.resize {
+            resize.pull.settle(pose, offset, now);
+            resize.changed = true;
+        }
+        if keep && failed.is_none() {
+            // Out a moment longer, so what it settled on can be read (its end may have settled away
+            // from under the pointer).
+            let until = now + Duration::from_millis(u64::from(LENGTH_SHOWN_MS) + LENGTH_FADE);
+            self.linger_until = Some(self.linger_until.map_or(until, |was| was.max(until)));
+            self.start_timer(TIMER_LENGTH_SHOWN, LENGTH_SHOWN_MS);
+        } else if let Some(note) = &mut self.length_note {
+            note.leaving = true;
+        }
+        failed
+    }
+
+    /// Saves the length an end was dragged to, without waiting for it.
+    fn save_length(&mut self, icons: u32) -> std::result::Result<(), String> {
+        let (store, _) = self.editable()?;
+        self.tickets += 1;
+        let ticket = self.tickets;
+        let (before, mut ours) = self.length_save.take().map_or((self.settings.icons_at_a_time, Vec::new()), |save| (save.before, save.ours));
+        let known: Vec<u32> = ours.iter().copied().chain([before]).collect();
+        ours.push(icons);
+        self.length_save = Some(LengthSave { ticket, before, ours });
+        let (chosen, done, hwnd) = (SystemTime::now(), self.length_saved.clone(), self.hwnd.map(|hwnd| hwnd.0 as isize));
+        self.saves.add(move || {
+            let saved = LengthSave::save(&store, icons, chosen, &known);
+            if let Ok(mut done) = done.lock() {
+                done.push((ticket, saved));
+            }
+            if let Some(hwnd) = hwnd {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut std::ffi::c_void)), WM_APP_LENGTH_SAVED, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+        log_info!("an end of the dock dragged: {}", if icons == 0 { "as many icons as fit".to_string() } else { format!("{icons} icons at a time") });
+        Ok(())
+    }
+
+    /// The dock is ending: a change just made is saved first.
+    fn finish_saves(&mut self) {
+        if !self.saves.finish(LAST_SAVE_WAIT) {
+            log_warn!("ending before the last change was saved");
+        }
+    }
+
+    /// A length was saved, or couldn't be. Only the last one chosen decides: if it's in dock.toml
+    /// that's read back like any other change; if not, the dock goes back to the length it has
+    /// there, and says why.
+    fn receive_length_saves(&mut self) -> Option<Action> {
+        let done = self.length_saved.lock().map(|mut done| std::mem::take(&mut *done)).unwrap_or_default();
+        for (ticket, saved) in done {
+            let Some(save) = &mut self.length_save else { break };
+            if ticket != save.ticket {
+                match saved {
+                    LengthSaved::Saved(icons) => save.before = icons,
+                    LengthSaved::Newer => {}
+                    LengthSaved::Failed(why) => log_info!("a length wasn't saved, but another was chosen since ({why})"),
+                }
+                continue;
+            }
+            let before = save.before;
+            self.length_save = None;
+            match saved {
+                LengthSaved::Saved(_) | LengthSaved::Newer => {
+                    self.length_read = true;
+                    return self.read_length_back().map(Action::FileError);
+                }
+                LengthSaved::Failed(why) => {
+                    log_warn!("the dock's new length wasn't saved: {why}");
+                    self.take_length_back(before);
+                    return Some(Action::Error(why));
+                }
+            }
+        }
+        None
+    }
+
+    /// Reads dock.toml after a new length went in, once the dock has settled (`finish_resize`) and
+    /// nothing on it is in use: reading it back would end a drag or close a pop-up.
+    fn read_length_back(&mut self) -> Option<String> {
+        if self.resize.is_some() {
+            return None;
+        }
+        if self.in_use() {
+            self.start_timer(TIMER_CONFIG, CONFIG_SETTLE_MS);
+            return None;
+        }
+        self.reload_keeping_undo().err()
+    }
+
+    /// The menu, a pop-up, or a press or drag of anything is on.
+    fn in_use(&self) -> bool {
+        self.menu_open || self.drag.is_some() || self.press.is_some() || self.child_press.is_some() || self.incoming.is_some() || self.group.is_some() || self.resize.is_some()
+    }
+
+    /// The length chosen couldn't be saved: back to `icons` at a time, gliding if it's in sight.
+    fn take_length_back(&mut self, icons: u32) {
+        let from = self.with_plan(|plan| plan.at_rest());
+        self.settings.icons_at_a_time = icons;
+        if let Some(note) = &mut self.length_note {
+            note.leaving = true;
+        }
+        if self.holds_end() {
+            return; // held again: it settles from there, by the settings as they are now
+        }
+        if !self.window_visible {
+            self.apply_layout();
+            self.settle_if_hidden();
+            return;
+        }
+        let (offset, still, scale) = (self.scroll_target, self.reduced_motion, self.layout.geo.scale);
+        if self.resize.is_none() {
+            let pull = self.with_plan(|plan| Resize::new(plan, layout::End::Far, 0.0, from, offset, still, scale));
+            self.resize = pull.map(|pull| Resizing { pull, held: false, at: 0.0, changed: true });
+        }
+        let (pose, offset) = self.with_plan(|plan| {
+            let pose = plan.at_rest();
+            (pose, plan.lay_out(pose, None).nearest(offset))
+        });
+        match &mut self.resize {
+            Some(resize) => {
+                resize.pull.settle(pose, offset, Instant::now());
+                resize.changed = true;
+            }
+            None => self.apply_layout(),
+        }
+        self.render();
+    }
+
+    /// An end dragged, or settling: the dock as long as it is now. Whether it was drawn anew.
+    fn step_resize(&mut self, now: Instant) -> bool {
+        let Some(resize) = self.resize.as_mut().filter(|resize| resize.changed || resize.pull.moving()) else { return false };
+        resize.changed = false;
+        let (pose, offset) = resize.pull.step(now);
+        let settled = !resize.held && !resize.pull.moving();
+        let (from, to) = self.span();
+        let mut layout = self.with_plan(|plan| plan.lay_out(pose, Some(to - from)));
+        layout.set_offset(offset);
+        if (layout.geo.icon, layout.geo.gap) != (self.layout.geo.icon, self.layout.geo.gap) {
+            self.names = None; // (their picture is made for one size)
+        }
+        self.layout = layout;
+        self.place_window(self.layout.window_x(from, to));
+        (self.scroll_target, self.scroll_shown, self.scroll_since) = (offset, offset, None);
+        self.arrow_glows = [None, None]; // (none is lit meanwhile; made again with the layout)
+        self.make_chevrons();
+        if settled {
+            self.start_timer(TIMER_LENGTH_SETTLED, 1);
+        }
+        true
+    }
+
+    /// The dock has settled at its new length: laid out as at rest and, if that's saved by now,
+    /// read back like any other change.
+    fn finish_resize(&mut self) -> Option<Action> {
+        if self.holds_end() {
+            return None;
+        }
+        self.resize.take()?;
+        self.apply_layout();
+        let read = if self.length_read { self.reload_keeping_undo() } else { Ok(()) };
+        self.end_hovered = None;
+        self.rehover();
+        if self.window_visible {
+            self.render();
+        }
+        read.err().map(Action::FileError)
+    }
+
+    /// Whether the line on each end is going up (the end under the pointer; both, once one is
+    /// dragged) or down.
+    fn end_grip_goal(&self) -> [f32; 2] {
+        let held = self.holds_end();
+        [layout::End::Near, layout::End::Far].map(|end| if held || (self.end_hovered == Some(end) && self.reveal_target == 1.0) { 1.0 } else { 0.0 })
     }
 
     /// The arrow under the pointer (a mouse message's position), if the dock scrolls.
@@ -5581,6 +6400,7 @@ impl Dock {
         let (left, top) = self.origin();
         let (along, away) = self.layout.geo.frame().from_window((pt.x - left) as f32, (pt.y - top) as f32);
         let hovered = self.layout.hit_test(along, away);
+        self.pointer_along = along;
         if hovered != self.hovered {
             if let Some(index) = hovered {
                 self.request_zoom(index);
@@ -5607,14 +6427,18 @@ impl Dock {
         }
     }
 
-    /// The launch effect on a clicked icon: a bounce or a glow pulse (none with Windows' "Animation
-    /// effects" off).
+    /// The launch effect on a clicked icon: a bounce, a glow pulse or a movement (none with Windows'
+    /// "Animation effects" off).
     fn launch_effect(&mut self, index: usize) {
         let Some(item) = self.items.get_mut(index).filter(|_| !self.reduced_motion) else { return };
         match self.settings.launch_effect {
             LaunchEffect::Bounce => item.bounce_start = Some(Instant::now()),
             LaunchEffect::Glow => item.pulse_start = Some(Instant::now()),
-            LaunchEffect::None => {}
+            effect => {
+                if let Some(what) = effect.movement() {
+                    item.start_moving(what, true, Instant::now());
+                }
+            }
         }
     }
 
@@ -5684,6 +6508,13 @@ impl Dock {
         }
     }
 
+    /// The end of the dock under the pointer (a mouse message's position), if it can be dragged.
+    fn end_at_mouse(&self, lparam: LPARAM) -> Option<layout::End> {
+        let (x, y) = point_from_lparam(lparam);
+        let (along, away) = self.layout.geo.frame().from_window(x as f32, y as f32);
+        self.end_under(along, away)
+    }
+
     /// The separator under the pointer (a mouse message's position), if any.
     fn separator_at(&self, lparam: LPARAM) -> Option<usize> {
         let (x, y) = point_from_lparam(lparam);
@@ -5706,12 +6537,17 @@ impl Dock {
             // A new taskbar has no tray icons: the dock's goes in again.
             self.tray = None;
             self.apply_tray();
+            // News of the Recycle Bin came from the Explorer that's gone: asked for again.
+            self.bin_news = None;
+            self.watch_bin();
             self.schedule_recheck();
             return (done, None);
         }
         match msg {
             WM_MOUSEMOVE => {
-                if self.drag.is_some() {
+                if self.holds_end() {
+                    self.pull_end();
+                } else if self.drag.is_some() {
                     self.update_drag();
                 } else if self.drag_should_start() {
                     self.start_drag();
@@ -5725,9 +6561,15 @@ impl Dock {
                 }
                 (done, None)
             }
+            WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && self.points_at_end() => {
+                self.set_end_cursor();
+                (Some(LRESULT(1)), None)
+            }
             WM_MOUSELEAVE => {
                 self.tracking_mouse = false;
                 self.hovered = None;
+                self.on_separator = false;
+                self.end_hovered = None;
                 if matches!(self.hint, Some(Pressed::Item(_))) {
                     self.hint = None;
                 }
@@ -5736,6 +6578,20 @@ impl Dock {
                 }
                 (done, None)
             }
+            // An end of the dock: dragged, it makes the dock longer or shorter. (Not again while it
+            // settles, a fifth of a second.)
+            WM_LBUTTONDOWN if self.resize.is_some() => (done, None),
+            WM_LBUTTONDOWN if self.end_at_mouse(lparam).is_some() => {
+                if let Some(end) = self.end_at_mouse(lparam) {
+                    self.take_end(end);
+                }
+                (done, None)
+            }
+            WM_LBUTTONUP if self.holds_end() => {
+                self.pull_end(); // to where it was let go of
+                (done, self.let_go_of_end(true))
+            }
+            WM_RBUTTONUP if self.holds_end() => (done, self.let_go_of_end(false)),
             // Scrolling: an arrow takes the press (it scrolls when let go on, below); nothing
             // under it is picked up.
             WM_LBUTTONDOWN if self.arrow_under(lparam).is_some() => {
@@ -5751,6 +6607,7 @@ impl Dock {
                 (done, None)
             }
             // The mouse wheel (turned toward you, or tilted right: on along the dock), a notch an icon.
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.resize.is_some() => (done, None),
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL if self.layout.scroll.is_some() => {
                 let delta = (wparam.0 >> 16) as u16 as i16 as i32;
                 self.wheel_rest += if msg == WM_MOUSEWHEEL { -delta } else { delta };
@@ -5855,6 +6712,7 @@ impl Dock {
                 // Windows gave the mouse to another window (not us letting go): cancel the drag.
                 if lparam.0 != self.hwnd.map_or(0, |hwnd| hwnd.0 as isize) {
                     self.press = None;
+                    self.let_go_of_end(false);
                     self.cancel_drag();
                 }
                 (done, None)
@@ -5900,6 +6758,7 @@ impl Dock {
                     // item that's back, an updated program's icon) happens now, while nobody's
                     // using it, and the next looks are taken (as coming out does).
                     self.refresh_hidden();
+                    self.check_recycle_bin();
                     self.recheck_missing(false);
                     self.check_icon_stamps(false);
                 }
@@ -5926,6 +6785,18 @@ impl Dock {
                 }
                 (done, None)
             }
+            WM_TIMER if wparam.0 == TIMER_LENGTH_SHOWN => {
+                self.stop_timer(TIMER_LENGTH_SHOWN);
+                if let Some(note) = &mut self.length_note {
+                    note.leaving = true;
+                }
+                (done, None)
+            }
+            WM_TIMER if wparam.0 == TIMER_LENGTH_SETTLED => {
+                self.stop_timer(TIMER_LENGTH_SETTLED);
+                (done, self.finish_resize())
+            }
+            WM_APP_LENGTH_SAVED => (done, self.receive_length_saves()),
             WM_TIMER if wparam.0 == TIMER_CONFIG => {
                 self.stop_timer(TIMER_CONFIG);
                 (done, self.check_config_now().map(Action::FileError))
@@ -6139,9 +7010,24 @@ impl Dock {
                 (done, None)
             }
             WM_APP_RECHECK_BIN => {
-                self.bin_checked = None;
-                self.bin_check_again = self.bin_checking; // the one under way may have started before
+                self.bin_checks.news(); // a check under way may have started before
                 self.check_recycle_bin();
+                (done, None)
+            }
+            WM_APP_BIN_NEWS => {
+                if system::BinNews::heard(wparam, lparam) {
+                    self.bin_checks.news();
+                    self.schedule_bin_check();
+                }
+                (done, None)
+            }
+            WM_TIMER if wparam.0 == TIMER_BIN => {
+                self.stop_timer(TIMER_BIN);
+                self.bin_checks.waiting = false;
+                if self.window_visible {
+                    self.check_recycle_bin();
+                    self.schedule_bin_check(); // (the timer was a little early)
+                }
                 (done, None)
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
@@ -6190,6 +7076,7 @@ impl Dock {
             // the dock straight after; the watchdog knows not to start it again.)
             WM_ENDSESSION if wparam.0 != 0 => {
                 log_info!("Windows is {}", if lparam.0 as u32 & ENDSESSION_LOGOFF != 0 { "signing out" } else { "shutting down or restarting" });
+                self.finish_saves();
                 (None, None)
             }
             WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID => {
@@ -6220,6 +7107,7 @@ impl Dock {
             }
             WM_DESTROY => {
                 self.listen_for_push(false);
+                self.finish_saves(); // (whoever asked it to close waits for the window to go)
                 if let Some(hwnd) = self.hwnd.filter(|_| self.hotkey.take().is_some()) {
                     unsafe {
                         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
@@ -6239,6 +7127,105 @@ impl Dock {
         if (self.hovered == Some(index) || onto) && self.reveal_target == 1.0 { 1.0 } else { 0.0 }
     }
 
+    /// Whether the icons beside the one pointed at grow too (not with Windows' "Animation effects"
+    /// off: then only that one does, at once).
+    fn magnifies(&self) -> bool {
+        self.settings.hover_zoom != HoverZoom::One && !self.reduced_motion
+    }
+
+    /// Magnifying: where the wave should be highest, along the dock; none for no wave. It follows
+    /// the pointer over the icons and the separators between them; dragging something in from
+    /// elsewhere, it's on the icon that would take it.
+    fn wave_aim(&self) -> Option<f32> {
+        if !self.magnifies() || self.reveal_target != 1.0 || self.drag.is_some() || self.resize.is_some() {
+            return None;
+        }
+        let g = &self.layout.geo;
+        if let Some(index) = self.incoming.as_ref().and_then(|incoming| incoming.onto) {
+            return self.layout.slot_of(index).map(|slot| slot.center(g));
+        }
+        match self.hovered {
+            Some(index) => self.layout.slot_of(index).map(|slot| self.pointer_along.clamp(g.origin + slot.left, g.origin + slot.left + slot.width)),
+            None => self.on_separator.then_some(self.pointer_along),
+        }
+    }
+
+    /// Whether the dock makes room for the bigger icons (1) or they overlap (0). A dock that
+    /// scrolls keeps its length, and so does one something is dragged onto.
+    fn wave_spread(&self) -> f32 {
+        let spreads = self.settings.hover_zoom == HoverZoom::Magnify && self.layout.scroll.is_none() && self.incoming.is_none();
+        if spreads { 1.0 } else { 0.0 }
+    }
+
+    fn wave_moving(&self) -> bool {
+        match self.wave_aim() {
+            Some(at) => self.wave.level != 1.0 || self.wave.at != at || self.wave.spread != self.wave_spread(),
+            None => self.wave.level != 0.0,
+        }
+    }
+
+    /// The wave rises and falls as fast as an icon zooms, and follows the pointer smoothly.
+    fn step_wave(&mut self, dt: f32, zoom_ms: u64) {
+        let (aim, spread) = (self.wave_aim(), self.wave_spread());
+        let wave = &mut self.wave;
+        if wave.level == 0.0 {
+            wave.spread = spread;
+            wave.at = aim.unwrap_or(wave.at);
+        }
+        wave.spread = motion::step_toward(wave.spread, spread, dt, zoom_ms, zoom_ms);
+        if let Some(at) = aim {
+            let left = at - wave.at;
+            wave.at = if left.abs() < 0.25 { at } else { wave.at + left * (1.0 - (-30.0 * dt).exp()) };
+        }
+        wave.level = motion::step_toward(wave.level, if aim.is_some() { 1.0 } else { 0.0 }, dt, zoom_ms, zoom_ms);
+        if aim.is_none() {
+            return;
+        }
+        // Those that grow enough to look soft otherwise get their zoom-size icon.
+        let enough = (self.layout.geo.hover_icon - self.layout.geo.icon) * 0.15;
+        if let Some(swell) = self.layout.swell(Wave { level: 1.0, ..self.wave }, self.room()) {
+            for index in (0..swell.grow.len()).filter(|&index| swell.grow[index] > enough) {
+                self.request_zoom(index);
+            }
+        }
+    }
+
+    /// The hover movement chosen (none with Windows' "Animation effects" off).
+    fn hover_movement(&self) -> Option<Move> {
+        self.settings.hover_move.movement().filter(|_| !self.reduced_motion)
+    }
+
+    /// The icon pointed at has yet to move.
+    fn move_waits(&self) -> bool {
+        self.hover_movement().is_some() && (self.stay.on != self.hovered || (self.hovered.is_some() && !self.stay.moved && self.reveal_target == 1.0))
+    }
+
+    /// Moves the icon pointed at, once the dock is out and the pointer has rested on it a moment.
+    fn step_hover_move(&mut self, now: Instant) {
+        if self.stay.on != self.hovered {
+            self.stay = Stay { on: self.hovered, since: now, moved: false };
+        }
+        let (Some(what), Some(index), false) = (self.hover_movement(), self.stay.on, self.stay.moved) else { return };
+        if self.reveal != 1.0 {
+            self.stay.since = now;
+        } else if now.duration_since(self.stay.since) >= MOVE_AFTER {
+            self.stay.moved = true;
+            if let Some(item) = self.items.get_mut(index) {
+                item.start_moving(what, false, now);
+            }
+        }
+    }
+
+    /// Where an item's icon is drawn now, in the dock's own directions: along, away, and its size.
+    fn icon_place(&self, slot: &layout::Slot, swell: Option<&layout::Swell>, bounce: f32) -> (f32, f32, f32) {
+        let g = &self.layout.geo;
+        match swell {
+            Some(swell) => layout::swollen_rect(g, slot, swell.grow[slot.item], swell.shift[slot.item], bounce),
+            None if self.magnifies() => layout::swollen_rect(g, slot, 0.0, 0.0, bounce),
+            None => layout::icon_rect(g, slot, self.items[slot.item].hover_t, bounce),
+        }
+    }
+
     /// Whether an arrow's glow is going up (1: under the pointer, where it can go on) or down.
     fn arrow_glow_goal(&self) -> [f32; 2] {
         [layout::Arrow::Back, layout::Arrow::Forward].map(|arrow| {
@@ -6251,20 +7238,41 @@ impl Dock {
         self.popup_fading.is_some()
             || self.group.as_ref().and_then(|open| open.folder.as_ref()).is_some_and(|f| f.aim.is_some() || f.beside.iter().any(|b| b.aim.is_some()))
             || self.scroll_since.is_some()
+            || self.resize.as_ref().is_some_and(|resize| resize.changed || resize.pull.moving())
+            || self.end_grips != self.end_grip_goal()
+            || self.length_note.as_ref().is_some_and(|note| note.leaving)
             || self.arrow_glow != self.arrow_glow_goal()
             || self.reveal != self.reveal_target
-            || self
-                .items
-                .iter()
-                .enumerate()
-                .any(|(i, item)| item.hover_t != self.hover_goal(i) || item.effect_running() || item.shift != self.shift_target(i))
+            || self.wave_moving()
+            || self.move_waits()
+            || self.items.iter().enumerate().any(|(i, item)| {
+                let goal = self.hover_goal(i);
+                item.hover_t != goal || item.effect_running() || item.shift != self.shift_target(i) || (item.after > 0.0 && goal == 0.0)
+            })
     }
 
     fn frame(&mut self) {
         let now = Instant::now();
         let dt = self.last_frame.map_or(1.0 / 120.0, |last| (now - last).as_secs_f32()).min(0.05);
         self.last_frame = Some(now);
+        if self.step(now, dt) {
+            self.render();
+        } else {
+            self.move_window(); // only the slide is moving: no redraw needed
+        }
 
+        if self.reveal == 0.0 && self.reveal_target == 0.0 && self.window_visible {
+            self.finish_hiding();
+            self.set_poll(100);
+        }
+        if !self.needs_frames() {
+            self.last_frame = None;
+        }
+    }
+
+    /// Moves everything that's moving on by `dt` seconds. Whether the dock has to be drawn again
+    /// (not when only its window slides).
+    fn step(&mut self, now: Instant, dt: f32) -> bool {
         // With Windows' "Animation effects" off, everything jumps straight to where it's going.
         let s = &self.settings;
         let (slide_in, slide_out, zoom_ms) =
@@ -6272,7 +7280,11 @@ impl Dock {
         self.reveal = motion::step_toward(self.reveal, self.reveal_target, dt, slide_in, slide_out);
         let goals: Vec<f32> = (0..self.items.len()).map(|i| self.hover_goal(i)).collect();
         let hover_was_moving = self.items.iter().zip(&goals).any(|(item, goal)| item.hover_t != *goal);
-        let effects_were_running = self.items.iter().any(Item::effect_running);
+        self.step_hover_move(now);
+        let effects_were_running = self.items.iter().any(|item| item.effect_running() || item.after > 0.0);
+        let wave_was_moving = self.wave_moving();
+        self.step_wave(dt, zoom_ms);
+        let lingers = self.settings.afterglow && self.settings.hover_glow != HoverGlow::None && !self.reduced_motion;
         // Icons making room for a dragged one glide sideways.
         let targets: Vec<f32> = (0..self.items.len()).map(|i| self.shift_target(i)).collect();
         let shifts_were_moving = self.items.iter().zip(&targets).any(|(item, target)| item.shift != *target);
@@ -6294,6 +7306,17 @@ impl Dock {
             if item.shake_start.is_some_and(|start| now - start >= SHAKE) {
                 item.shake_start = None;
             }
+            if item.moving.is_some_and(|moving| now - moving.since >= moving.what.lasts()) {
+                item.moving = None;
+            }
+            if item.leaving.is_some_and(|(_, since)| now - since >= MOVE_FADES) {
+                item.leaving = None;
+            }
+            item.after = match (lingers, goal > 0.0) {
+                (false, _) => 0.0,
+                (true, true) => item.after.max(item.hover_t),
+                (true, false) => motion::step_toward(item.after, 0.0, dt, 0, AFTERGLOW),
+            };
         }
 
         // Scrolling: the icons glide to where an arrow or the wheel sent them, and settle.
@@ -6307,6 +7330,20 @@ impl Dock {
             self.layout.set_offset(self.scroll_shown);
             self.rehover();
         }
+        let resizing = self.step_resize(now);
+        let grip_goal = self.end_grip_goal();
+        let grips_fading = self.end_grips != grip_goal;
+        let (grip_fade, length_fade) = if self.reduced_motion { (0, 0) } else { (GRIP_FADE, LENGTH_FADE) };
+        for (grip, goal) in self.end_grips.iter_mut().zip(grip_goal) {
+            *grip = motion::step_toward(*grip, goal, dt, grip_fade, grip_fade);
+        }
+        let length_leaving = self.length_note.as_ref().is_some_and(|note| note.leaving);
+        if let Some(note) = self.length_note.as_mut().filter(|note| note.leaving) {
+            note.shown = motion::step_toward(note.shown, 0.0, dt, 0, length_fade);
+            if note.shown == 0.0 {
+                self.length_note = None;
+            }
+        }
         let arrow_goal = self.arrow_glow_goal();
         let arrows_glowing = self.arrow_glow != arrow_goal;
         let (glow_in, glow_out) = if self.reduced_motion { (0, 0) } else { (ARROW_GLOW_IN, ARROW_GLOW_OUT) };
@@ -6317,26 +7354,17 @@ impl Dock {
         self.fade_popup();
         // A folder's pop-up scrolling (it's drawn on its own; the dock needn't be).
         self.step_popup_scroll(dt);
-        let content_changing = !self.slide_by_moving
+        !self.slide_by_moving
             || scrolling
+            || resizing
+            || grips_fading
+            || length_leaving
             || arrows_glowing
             || effects_were_running
+            || wave_was_moving
             || shifts_were_moving
             || (0..self.items.len()).any(|i| self.items[i].hover_t != self.hover_goal(i))
-            || hover_was_moving;
-        if content_changing {
-            self.render();
-        } else {
-            self.move_window(); // only the slide is moving: no redraw needed
-        }
-
-        if self.reveal == 0.0 && self.reveal_target == 0.0 && self.window_visible {
-            self.finish_hiding();
-            self.set_poll(100);
-        }
-        if !self.needs_frames() {
-            self.last_frame = None;
-        }
+            || hover_was_moving
     }
 
     fn render(&mut self) {
@@ -6434,8 +7462,10 @@ impl Dock {
 
     /// How strongly an item glows now: its hover (if the hover glow is on) or a launch pulse.
     fn glow_strength(&self, item: &Item) -> f32 {
-        let hover = if self.settings.hover_glow == HoverGlow::None { 0.0 } else { motion::ease_out(item.hover_t) };
-        hover.max(item.pulse())
+        let hover = if self.settings.hover_glow == HoverGlow::None { 0.0 } else { motion::ease_out(item.hover_t).max(effects::smooth(item.after)) };
+        // (Edge on, a flipping icon hides none of its glow: it dims meanwhile.)
+        let across = item.poses().map(|pose| pose.across).product::<f32>();
+        hover.max(item.pulse()) * (0.3 + 0.7 * across)
     }
 
     /// The glow's shape, made once and drawn in each icon's own colour (`FillOpacityMask`):
@@ -6497,7 +7527,33 @@ impl Dock {
         }
     }
 
+    fn panel_ink(&self) -> PanelInk {
+        PanelInk { g: self.layout.geo, skin: self.skin, solid: self.settings.background_opacity as f32 / 100.0, brush: self.brush.clone(), fill: self.fill.clone() }
+    }
+
+    /// The panel's two ends and one line between them, in a picture of their own (see `Panel`).
+    fn panel_picture(&mut self) -> Option<Panel> {
+        let (ink, g) = (self.panel_ink(), self.layout.geo);
+        let past = g.shadow.ceil() + 2.0;
+        let end = past + g.radius.ceil() + 2.0;
+        let long = 2.0 * end + 1.0;
+        let (width, height) = g.frame().window_size(long as i32, g.win_h);
+        match self.renderer.picture(width, height, |rt| ink.draw(rt, past, long - past)) {
+            Ok(picture) => Some(Panel { picture, past, end, made_for: Panel::shape(&g) }),
+            Err(e) => {
+                log_warn!("couldn't draw the panel ahead: {e}");
+                None
+            }
+        }
+    }
+
     fn draw(&mut self) -> Result<()> {
+        if self.panel.as_ref().is_some_and(|panel| panel.made_for != Panel::shape(&self.layout.geo)) {
+            self.panel = None;
+        }
+        if self.panel.is_none() && self.resize.is_none() {
+            self.panel = self.panel_picture();
+        }
         if self.settings.show_labels && self.settings.always_show_labels && self.names.is_none() {
             self.names = self.names_picture();
         }
@@ -6511,17 +7567,20 @@ impl Dock {
             }
         }
         let glow_mask = if glows.is_empty() { None } else { self.glow_mask() };
+        // Magnifying: how much each icon has grown and moved along, and the panel with them.
+        let swell = self.layout.swell(self.wave, self.room());
+        let along = |index: usize| self.items[index].shift + swell.as_ref().map_or(0.0, |swell| swell.shift[index]);
         let (width, height) = g.window_size();
         self.renderer.begin(width, height)?;
         let rt = self.renderer.rt.clone();
         let brush = &self.brush;
-        let no_stroke = None::<&ID2D1StrokeStyle>;
         unsafe {
             // Slide by drawing (when another screen sits beyond the edge, or a taskbar on it; see
             // `slide_by_moving`): everything moves past the screen edge as `reveal` goes to 0.
             let content_offset = self.content_offset();
             let (shift_x, shift_y) = g.frame().shift(content_offset);
-            rt.SetTransform(&translate(shift_x, shift_y));
+            let slid = translate(shift_x, shift_y);
+            rt.SetTransform(&slid);
             // Everything below is laid out in the dock's own directions (along the edge, away from
             // it) and placed for its edge (see `layout::Frame`): never turned, always upright.
             let frame = g.frame();
@@ -6534,7 +7593,8 @@ impl Dock {
                 rounded(l, t, r, b, radius)
             };
 
-            let (left, right, bottom) = (g.panel_left, g.panel_left + g.panel_w, g.panel_h);
+            let longer = swell.as_ref().map_or((0.0, 0.0), |swell| (swell.start, swell.end));
+            let (left, right, bottom) = ((g.panel_left + longer.0).round(), (g.panel_left + g.panel_w + longer.1).round(), g.panel_h);
             // Hanging from the edge, the panel's edge side sits beyond the screen, so only the far
             // corners show rounded; a floating one shows all four.
             let floating = g.panel_top > 0.0;
@@ -6542,43 +7602,9 @@ impl Dock {
             let skin = self.skin;
             let colour = |Rgba(r, gr, b, a): Rgba, times: f32| rgba(r, gr, b, a * times);
 
-            // Soft shadow: 1 px rings fading out (CrystalXP's falloff, at the style's strength).
-            // The shadow, fill and edge all follow the background opacity setting.
-            let solid = self.settings.background_opacity as f32 / 100.0;
-            let rings = if solid > 0.0 { g.shadow as i32 } else { 0 };
-            for d in 1..=rings {
-                let t = (d as f32 - 0.5) / g.shadow;
-                brush.SetColor(&rgba(0.0, 0.0, 0.0, skin.shadow * (1.0 - t) * (1.0 - t) * solid));
-                let grow = d as f32 - 0.5;
-                let ring_top = if floating { top - grow } else { top };
-                rt.DrawRoundedRectangle(
-                    &round_at(left - grow, ring_top, right + grow, bottom + grow, g.radius + grow),
-                    brush,
-                    1.0,
-                    no_stroke,
-                );
-            }
-            if let Some(fill) = &self.fill {
-                rt.FillRoundedRectangle(&round_at(left, top, right, bottom, g.radius), fill);
-            }
-            brush.SetColor(&colour(skin.edge, solid));
-            let edge_top = if floating { top + 0.5 } else { top };
-            rt.DrawRoundedRectangle(
-                &round_at(left + 0.5, edge_top, right - 0.5, bottom - 0.5, g.radius - 0.5),
-                brush,
-                1.0,
-                no_stroke,
-            );
-            if let Some(inner) = skin.inner_edge {
-                // Glass: a fainter line just inside, so the rim catches the light.
-                brush.SetColor(&colour(inner, solid));
-                let inner_top = if floating { top + 1.5 } else { top };
-                rt.DrawRoundedRectangle(
-                    &round_at(left + 1.5, inner_top, right - 1.5, bottom - 1.5, (g.radius - 1.5).max(0.0)),
-                    brush,
-                    1.0,
-                    no_stroke,
-                );
+            match &self.panel {
+                Some(panel) if panel.fits(left, right) => panel.draw(&rt, &g, left, right),
+                _ => self.panel_ink().draw(&rt, left, right),
             }
 
             // Scrolling: under the pointer, an arrow's end of the panel glows, brightest at the
@@ -6621,8 +7647,8 @@ impl Dock {
                 for &(index, strength, [r, gr, b]) in &glows {
                     let Some(slot) = self.layout.slot_of(index) else { continue };
                     let item = &self.items[index];
-                    let (x, y, size) = layout::icon_rect(&g, slot, item.hover_t, item.bounce(g.bounce));
-                    let (cx, cy) = (x + item.shake(6.0 * g.scale) + item.shift + size / 2.0, y + size / 2.0);
+                    let (x, y, size) = self.icon_place(slot, swell.as_ref(), item.bounce(g.bounce));
+                    let (cx, cy) = (x + item.shake(6.0 * g.scale) + item.shift + size / 2.0, y + size * (0.5 + item.lift()));
                     // Out to about a third of the icon past its edge; a pulse reaches a little further.
                     let radius = size * (0.85 + 0.12 * item.pulse());
                     brush.SetColor(&rgba(r, gr, b, peak * strength));
@@ -6637,18 +7663,41 @@ impl Dock {
                     continue; // it's under the pointer, in its own window
                 }
                 if slot.separator {
-                    let x = (slot.center(&g) + self.items[slot.item].shift).floor();
+                    let x = (slot.center(&g) + along(slot.item)).floor();
                     brush.SetColor(&colour(skin.divider, 1.0));
                     rt.FillRectangle(&at(x, g.panel_top + inset, x + 1.0, g.panel_h - inset), brush);
                 } else {
                     icons.push(slot);
                 }
             }
+            // An item's icon in its place, `part` as solid as it would be.
+            let paint = |index: usize, dest: D2D_RECT_F, part: f32| {
+                let item = &self.items[index];
+                let size = dest.right - dest.left;
+                // The icon opacity setting, rising to solid as the icon grows under the pointer.
+                let opacity = (icon_opacity + (1.0 - icon_opacity) * item.hover_t) * part;
+                if item.shows_preview() {
+                    draw_group_tile(&rt, brush, item, dest, opacity);
+                    return;
+                }
+                let bitmap = if size > g.icon + 0.5 { item.zoom.as_ref().or(item.base.as_ref()) } else { item.base.as_ref() };
+                match bitmap {
+                    Some(bitmap) => {
+                        // Dimmed further: the program is missing and couldn't be repaired.
+                        let opacity = if self.missing.contains(&index) { 0.4 * opacity } else { opacity };
+                        rt.DrawBitmap(bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None)
+                    }
+                    None => {
+                        brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.35 * part));
+                        rt.FillRoundedRectangle(&rounded(dest.left, dest.top, dest.right, dest.bottom, size * 0.2), brush);
+                    }
+                }
+            };
             // One icon. `whole`: drawn all of it (one pointed at); otherwise one reaching under an
             // arrow fades as it goes.
             let draw_icon = |slot: &layout::Slot, whole: bool| {
                 let item = &self.items[slot.item];
-                let (x, y, size) = layout::icon_rect(&g, slot, item.hover_t, item.bounce(g.bounce));
+                let (x, y, size) = self.icon_place(slot, swell.as_ref(), item.bounce(g.bounce));
                 let x = x + item.shake(6.0 * g.scale) + item.shift;
                 let dest = at(x, y, x + size, y + size);
                 let part = if whole { 1.0 } else { self.layout.shown_part(x, x + size) };
@@ -6661,31 +7710,21 @@ impl Dock {
                     brush.SetColor(&rgba(0.55, 0.78, 1.0, 0.55));
                     rt.FillRoundedRectangle(&round_at(x - m, y - m, x + size + m, y + size + m, size * 0.25), brush);
                 }
-                if item.shows_preview() {
-                    let opacity = (icon_opacity + (1.0 - icon_opacity) * item.hover_t) * part;
-                    draw_group_tile(&rt, brush, item, dest, opacity);
-                    return;
+                // Moving: turned, stretched or lifted about its own place.
+                let moved = item.poses().map(|pose| pose.matrix(g.edge, dest.left, dest.top, size)).reduce(|a, b| a * b);
+                if let Some(moved) = moved {
+                    rt.SetTransform(&(moved * slid));
                 }
-                let bitmap = if size > g.icon + 0.5 { item.zoom.as_ref().or(item.base.as_ref()) } else { item.base.as_ref() };
-                match bitmap {
-                    Some(bitmap) => {
-                        // The icon opacity setting, rising to solid as the icon grows under the
-                        // pointer. Dimmed further: the program is missing and couldn't be repaired.
-                        let opacity = (icon_opacity + (1.0 - icon_opacity) * item.hover_t) * part;
-                        let dim = self.missing.contains(&slot.item);
-                        let opacity = if dim { 0.4 * opacity } else { opacity };
-                        rt.DrawBitmap(bitmap, Some(&dest), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None)
-                    }
-                    None => {
-                        brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.35 * part));
-                        rt.FillRoundedRectangle(&round_at(x, y, x + size, y + size, size * 0.2), brush);
-                    }
+                paint(slot.item, dest, part);
+                if moved.is_some() {
+                    rt.SetTransform(&slid);
                 }
             };
             // Enlarged icons are drawn last, so they sit on top of their neighbours instead of
             // under the next icon along (the most enlarged on top of all). Scrolling, they're drawn
             // after the arrows too.
-            icons.sort_by(|a, b| self.items[a.item].hover_t.total_cmp(&self.items[b.item].hover_t));
+            let grown = |index: usize| swell.as_ref().map_or(self.items[index].hover_t, |swell| swell.grow[index]);
+            icons.sort_by(|a, b| grown(a.item).total_cmp(&grown(b.item)));
             let (resting, grown): (Vec<&layout::Slot>, Vec<&layout::Slot>) = icons.into_iter().partition(|slot| scroll.is_none() || self.items[slot.item].hover_t <= 0.0);
             for slot in &resting {
                 draw_icon(slot, false);
@@ -6695,21 +7734,47 @@ impl Dock {
             // line with round ends, dimmed where it can't go on. On a milky panel (frosted, a light
             // capsule: dark separators) dark; on the others white.
             // (Made with the layout, in `apply_layout`.)
-            if scroll.is_some() {
-                let on_milk = skin.divider.0 < 0.5;
+            let on_milk = skin.divider.0 < 0.5;
+            if let Some(scroll) = scroll {
                 let width = (1.7 * g.scale).max(1.5);
                 let arrows = [layout::Arrow::Back, layout::Arrow::Forward];
                 for ((glow_t, arrow), chevron) in self.arrow_glow.into_iter().zip(arrows).zip(&self.chevrons) {
                     let Some(chevron) = chevron else { continue };
                     let live = self.layout.can_scroll(arrow, self.scroll_target);
                     // Brighter as its glow comes up.
-                    let alpha = if live { 0.78 + 0.22 * glow_t } else { 0.3 };
+                    let alpha = scroll.shown * if live { 0.78 + 0.22 * glow_t } else { 0.3 };
                     brush.SetColor(&if on_milk { rgba(0.12, 0.16, 0.24, 0.9 * alpha) } else { rgba(1.0, 1.0, 1.0, alpha) });
                     self.renderer.stroke(chevron, brush, width);
                 }
             }
+            // An end that can be dragged, under the pointer: a line on it, as tall as the panel is
+            // straight there (short of its corners, and of a capsule's round ends).
+            let deep = bottom - g.panel_top;
+            let tall = (deep - 12.0 * g.scale).min(if g.radius * 2.0 >= deep - 1.0 { 2.0 * (6.0 * g.scale * g.radius).sqrt() } else { f32::MAX });
+            for (shown, (from, to)) in self.end_grips.into_iter().zip([(left - g.scale, left + 3.0 * g.scale), (right - 3.0 * g.scale, right + g.scale)]) {
+                if shown > 0.0 && tall > 0.0 {
+                    let (from, to, middle) = (from.round(), to.round(), g.panel_top + deep / 2.0);
+                    let line = |grow: f32| round_at(from - grow, middle - tall / 2.0 - grow, to + grow, middle + tall / 2.0 + grow, (to - from) / 2.0 + grow);
+                    brush.SetColor(&rgba(0.0, 0.0, 0.0, 0.3 * shown));
+                    rt.FillRoundedRectangle(&line(1.0), brush);
+                    brush.SetColor(&if on_milk { rgba(0.12, 0.16, 0.24, 0.9 * shown) } else { rgba(1.0, 1.0, 1.0, shown) });
+                    rt.FillRoundedRectangle(&line(0.0), brush);
+                }
+            }
             for slot in &grown {
                 draw_icon(slot, true);
+            }
+            // Zooming away: a copy of the icon over everything, growing and fading.
+            for slot in self.layout.slots.iter().filter(|slot| !slot.separator && Some(slot.item) != dragged) {
+                for (larger, shown) in self.items[slot.item].poses().filter_map(|pose| pose.copy) {
+                    let (x, y, size) = self.icon_place(slot, swell.as_ref(), 0.0);
+                    let x = x + self.items[slot.item].shift;
+                    let dest = at(x, y, x + size, y + size);
+                    let middle = Vector2 { X: (dest.left + dest.right) / 2.0, Y: (dest.top + dest.bottom) / 2.0 };
+                    rt.SetTransform(&(Matrix3x2::scale_around(larger, larger, middle) * slid));
+                    paint(slot.item, dest, shown);
+                    rt.SetTransform(&slid);
+                }
             }
             clip();
 
@@ -6759,7 +7824,7 @@ impl Dock {
                         let slot = self.layout.slot_of(index)?;
                         self.text_format.as_ref()?;
                         let half = self.label_width_of(text) / 2.0 + 4.0 * g.scale;
-                        let cx = slot.center(&g) + self.items[index].shift;
+                        let cx = slot.center(&g) + along(index);
                         Some((cx - half, cx + half, self.items[index].hover_t))
                     })
                 } else {
@@ -6774,17 +7839,19 @@ impl Dock {
                     let item = &self.items[index];
                     let beside = [k.checked_sub(1), Some(k + 1)].into_iter().flatten().filter_map(|n| icons.get(n)).map(|s| self.items[s.item].hover_t).fold(0.0f32, f32::max);
                     let covered = cover.map_or(0.0, |(from, to, t)| {
-                        let left = slot.center(&g) + item.shift - names.cell_w / 2.0 + 4.0 * g.scale;
+                        let left = slot.center(&g) + along(index) - names.cell_w / 2.0 + 4.0 * g.scale;
                         let right = left + names.cell_w - 8.0 * g.scale;
                         if right > from && left < to { t } else { 0.0 }
                     });
                     // (Scrolling: it fades with its icon under an arrow.)
                     let part = self.layout.shown_part(slot.center(&g) + item.shift - g.icon / 2.0, slot.center(&g) + item.shift + g.icon / 2.0);
-                    let opacity = (1.0 - item.hover_t) * (1.0 - 0.8 * beside) * (1.0 - covered) * part;
+                    // (Magnified, an icon grows over its name, which is gone by half way.)
+                    let under = swell.as_ref().map_or(0.0, |swell| (2.0 * swell.grow[index] / (g.hover_icon - g.icon).max(1.0)).min(1.0));
+                    let opacity = (1.0 - item.hover_t) * (1.0 - 0.8 * beside) * (1.0 - covered) * (1.0 - under) * part;
                     if opacity <= 0.01 {
                         continue;
                     }
-                    let centre = slot.center(&g) + item.shift + item.shake(6.0 * g.scale);
+                    let centre = slot.center(&g) + along(index) + item.shake(6.0 * g.scale);
                     let source = rect(cell as f32 * names.cell_w, 0.0, (cell + 1) as f32 * names.cell_w, names.cell_h);
                     // Under (or over) the icons, a cell as wide as a slot; on a side, beside them,
                     // a line as long as there's room for.
@@ -6805,8 +7872,11 @@ impl Dock {
                 if let Some(slot) = self.layout.slot_of(index) {
                     let item = &self.items[index];
                     let opacity = item.hover_t;
+                    // (Just past where the grown icon reaches; magnified, the size under the pointer
+                    // changes a little as it goes along, and the name stays level.)
                     let (_, y, size) = layout::icon_rect(&g, slot, item.hover_t, item.bounce(g.bounce));
-                    let cx = slot.center(&g);
+                    let y = y + item.lift() * size;
+                    let cx = swell.as_ref().map_or(slot.center(&g), |swell| (slot.center(&g) + swell.shift[index]).round());
                     let gap = if g.edge.is_side() { SIDE_TEXT_GAP } else { 3.0 };
                     // With every icon's name showing, on top or bottom its full name goes among
                     // them, just past its grown icon (the names it runs over have faded out).
@@ -6858,6 +7928,25 @@ impl Dock {
                     brush.SetColor(&rgba(0.52, 0.72, 0.92, 1.0));
                     rt.DrawText(&strip.undo, format, &middle(undo_rect), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
+            }
+            // How many icons the end being dragged gives, beside it: where the strip goes, kept on
+            // the screen.
+            if let (Some(note), Some(format)) = (&self.length_note, &self.text_format) {
+                let pad = 12.0 * g.scale;
+                let width = (self.text_width(&note.text) + 2.0 * pad).round();
+                let long = if g.edge.is_side() { g.strip_h } else { width };
+                let end = if note.end == layout::End::Near { left } else { right };
+                let (from, to) = self.span();
+                let (margin, screen) = ((68.0 * g.scale).round(), ((from - self.win_x) as f32 + 4.0, (to - self.win_x) as f32 - 4.0));
+                let (first, last) = (screen.0.max(left - margin), screen.1.min(right + margin) - long);
+                let start = (end - long / 2.0).min(last).max(first).round();
+                let area = if g.edge.is_side() { at(start, g.strip_top, start + long, g.strip_top + width) } else { at(start, g.strip_top, start + long, g.strip_top + g.strip_h) };
+                brush.SetColor(&rgba(0.08, 0.08, 0.08, 0.84 * note.shown));
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: area, radiusX: 6.0 * g.scale, radiusY: 6.0 * g.scale }, brush);
+                brush.SetColor(&rgba(1.0, 1.0, 1.0, note.shown));
+                let line_h = self.settings.label_size * 1.4 * g.scale;
+                let top = ((area.top + area.bottom - line_h) / 2.0).round();
+                rt.DrawText(&note.text, format, &rect(area.left, top, area.right, top + line_h), brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             }
             rt.SetTransform(&translate(0.0, 0.0));
         }
@@ -7817,6 +8906,7 @@ pub fn run(opened: store::Opened, store: Store, home: Home, started: Instant, sa
         dock.schedule_update_check(true);
         dock.icons = Some(IconWorker::start(&dock.home, hwnd, WM_APP_ICONS, safe_mode));
         dock.relayout();
+        dock.watch_bin();
         dock.check_recycle_bin();
         dock.start_heal();
         // Start shown for a moment so it's obvious the dock is running, then tuck away.
@@ -7845,6 +8935,7 @@ pub fn run(opened: store::Opened, store: Store, home: Home, started: Instant, sa
 
         let drop_zone = with_dock(|dock| dock.drop_zone).flatten();
         message_loop(folder_watch);
+        with_dock(Dock::finish_saves);
         let _ = RevokeDragDrop(hwnd);
         if let Some(zone) = drop_zone {
             let _ = RevokeDragDrop(zone);
@@ -7921,85 +9012,324 @@ fn message_loop(mut folder_watch: Option<HANDLE>) {
 /// MsgWaitForMultipleObjectsEx's answer when messages (not the one handle) woke it.
 const WAIT_OBJECT_0_PLUS_1: windows::Win32::Foundation::WAIT_EVENT = windows::Win32::Foundation::WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
 
-/// Measures frame cost (`--bench`) without anything appearing on screen: renders a hover sweep
-/// across every icon and a full slide into a window that's never shown, and times each frame.
-pub fn bench(config: Config, home: Home) -> Result<String> {
+/// What one part of the bench took, frame by frame.
+struct Timing {
+    name: &'static str,
+    /// Each frame in milliseconds: working out what moved, drawing it, handing it to Windows.
+    frames: Vec<[f64; 3]>,
+    /// Frames with nothing to draw (the pointer between two icons, say): the dock itself has none
+    /// then, so they aren't among `frames`.
+    at_rest: u32,
+    /// Frames that couldn't be drawn or shown (not among `frames`), and what the first one said.
+    failed: u32,
+    error: Option<String>,
+    /// Processor time the whole program used over these frames, in milliseconds.
+    cpu: Option<f64>,
+}
+
+impl Timing {
+    /// The frame time that `part` of the frames stay within (0.5: the middle one), in milliseconds.
+    fn within(sorted: &[f64], part: f64) -> f64 {
+        let nth = (part * sorted.len() as f64).ceil() as usize;
+        sorted.get(nth.clamp(1, sorted.len().max(1)) - 1).copied().unwrap_or(0.0)
+    }
+
+    fn line(&self) -> String {
+        let n = self.frames.len();
+        let failed = match &self.error {
+            Some(e) => format!("; {} FAILED ({e})", self.failed),
+            None => "; 0 failed".into(),
+        };
+        if n == 0 {
+            return format!("{}: nothing measured{failed}", self.name);
+        }
+        let mut whole: Vec<f64> = self.frames.iter().map(|frame| frame.iter().sum()).collect();
+        whole.sort_by(f64::total_cmp);
+        let mean = |k: usize| self.frames.iter().map(|frame| frame[k]).sum::<f64>() / n as f64;
+        let cpu = self.cpu.map_or("not known".into(), |ms| format!("{:.2} ms/frame", ms / n as f64));
+        format!(
+            "{}: {n} frames, {} at rest; time per frame p50 {:.2}, p95 {:.2}, p99 {:.2}, max {:.2} ms (on average step {:.3} + draw {:.2} + show {:.2}); processor time {cpu}{failed}",
+            self.name,
+            self.at_rest,
+            Self::within(&whole, 0.5),
+            Self::within(&whole, 0.95),
+            Self::within(&whole, 0.99),
+            whole[n - 1],
+            mean(0),
+            mean(1),
+            mean(2),
+        )
+    }
+}
+
+/// What a bench found: its report, every frame it timed (as CSV), and how many failed.
+pub struct Bench {
+    pub report: String,
+    pub frames: String,
+    pub failed: u32,
+}
+
+/// Frames drawn before each part is timed (glows, names and bigger icons are made on first use),
+/// and frames timed.
+const BENCH_WARM_UP: u32 = 60;
+const BENCH_FRAMES: u32 = 360;
+
+/// Frame cost (`--bench`): the dock's own frames, each step as long as at 120 a second but one right
+/// after the other, drawn into a window that's never shown. Time per frame is how long each took
+/// on the clock; processor time is what the program used meanwhile (all its threads, counted by
+/// Windows in steps of about 16 ms).
+pub fn bench(config: Config, home: Home) -> Result<Bench> {
     let hwnd = create_window()?;
     let mut dock = Dock::new(Some(hwnd), config, home, None, Mode::Normal)?;
-    dock.relayout(); // no icon worker here, so icons load directly
-    let zoom_px = dock.layout.geo.hover_icon as u32;
-    if let Ok(loader) = IconLoader::new(Some(dock.home.icon_cache())) {
-        for item in dock.items.iter_mut().filter(|item| !item.cfg.is_separator()) {
-            item.zoom = loader.load(&item.sources, zoom_px).and_then(|p| dock.renderer.bitmap(&p).ok());
-        }
-    }
-    let icons: Vec<usize> = (0..dock.items.len()).filter(|&i| !dock.items[i].cfg.is_separator()).collect();
-    let frame = |dock: &mut Dock| -> (f64, f64) {
-        let t0 = Instant::now();
-        let _ = dock.draw();
-        let t1 = Instant::now();
-        let _ = dock.renderer.present(hwnd, dock.win_x, dock.monitor.top - 2000); // off screen, never shown
-        (t1.duration_since(t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0)
-    };
-    let summarize = |name: &str, samples: &[(f64, f64)]| {
-        let n = samples.len() as f64;
-        let draw = samples.iter().map(|s| s.0).sum::<f64>() / n;
-        let present = samples.iter().map(|s| s.1).sum::<f64>() / n;
-        let worst = samples.iter().map(|s| s.0 + s.1).fold(0.0, f64::max);
-        let total = draw + present;
-        format!(
-            "{name}: {:.2} ms/frame (draw {draw:.2} + show {present:.2}), worst {worst:.2} ms; at 120 Hz ≈ {:.0}% of one core while it animates",
-            total,
-            total * 120.0 / 10.0
-        )
-    };
-
-    dock.reveal = 1.0;
-    dock.reveal_target = 1.0;
-    let mut hover = Vec::new();
-    for f in 0..360 {
-        let index = icons[f % icons.len()];
-        for item in &mut dock.items {
-            item.hover_t = 0.0;
-        }
-        dock.hovered = Some(index);
-        dock.items[index].hover_t = 0.6;
-        hover.push(frame(&mut dock));
-    }
-    dock.hovered = None;
-    for item in &mut dock.items {
-        item.hover_t = 0.0;
-    }
-    let mut slide = Vec::new();
-    dock.slide_by_moving = false;
-    for f in 0..=120 {
-        dock.reveal = f as f32 / 120.0;
-        slide.push(frame(&mut dock));
-    }
-    let mut moves = Vec::new();
-    dock.slide_by_moving = true;
-    for f in 0..=120 {
-        dock.reveal = f as f32 / 120.0;
-        let t0 = Instant::now();
-        dock.move_window();
-        moves.push((t0.elapsed().as_secs_f64() * 1000.0, 0.0));
-    }
-    let g = dock.layout.geo;
-    let result = format!(
-        "bench: {} items, window {}x{} px, icon {} px, zoom {} px\n  {}\n  {}\n  {}",
-        dock.items.len(),
-        g.win_w,
-        g.win_h,
-        g.icon,
-        g.hover_icon,
-        summarize("hover sweep", &hover),
-        summarize("slide, redrawing", &slide),
-        summarize("slide, moving the window", &moves)
-    );
+    dock.apply_layout();
+    let (icons_said, icons_missing) = dock.time_icons(hwnd);
+    // (The icons are read directly from here on, and a server that's off would hold that up.)
+    let home = dock.home.clone();
+    dock.items.retain(|item| !icons::on_network(&icons::sources_for(&resolved(&home, &item.cfg), false)));
+    dock.relayout();
+    let result = dock.bench(BENCH_WARM_UP, BENCH_FRAMES).map(|bench| Bench { report: bench.report + &icons_said, failed: bench.failed + icons_missing, ..bench });
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
-    Ok(result)
+    result
+}
+
+impl Dock {
+    /// How long the icons take to come once they're asked for, as the dock asks for them: with none
+    /// kept from before, then again from the cache; and one more behind a tidying of the cache.
+    /// Those on a network place are asked for first and not waited for: the others mustn't wait
+    /// behind them. And how many never came.
+    fn time_icons(&self, hwnd: HWND) -> (String, u32) {
+        let (size, zoom) = (self.layout.geo.icon as u32, self.layout.geo.hover_icon as u32);
+        let sources = self.items.iter().map(|item| icons::sources_for(&resolved(&self.home, &item.cfg), false));
+        let (remote, local): (Vec<_>, Vec<_>) = sources.enumerate().filter(|(_, sources)| !sources.is_empty()).partition(|(_, sources)| icons::on_network(sources));
+        let cache = std::env::temp_dir().join(format!("dock-bench-icons-{}", std::process::id()));
+        let (mut said, mut missing) = (String::new(), 0);
+        if local.is_empty() {
+            return (said, missing);
+        }
+        for name in ["none kept yet", "kept from before"] {
+            let worker = IconWorker::start_in(cache.clone(), hwnd, WM_APP_ICONS, false);
+            let (asked, mut first, mut came, mut empty) = (Instant::now(), None, 0, 0);
+            for (item, sources) in remote.iter().chain(&local) {
+                worker.request(Job { generation: 1, item: *item, size, part: Part::Base, sources: sources.clone(), also: (zoom > size).then_some(zoom), ticket: 0 });
+            }
+            while came < local.len() && asked.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_micros(200));
+                let done = worker.done.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
+                for icon in done.iter().filter(|icon| local.iter().any(|(item, _)| *item == icon.item)) {
+                    first.get_or_insert_with(|| asked.elapsed());
+                    came += 1;
+                    empty += icon.pixels.is_none() as u32;
+                }
+            }
+            let all = asked.elapsed();
+            let keep = remote.iter().chain(&local).flat_map(|(_, sources)| [(sources.clone(), size), (sources.clone(), zoom)]).collect();
+            worker.prune(keep);
+            std::thread::sleep(Duration::from_millis(50)); // (it's at it by now)
+            let (tidied, (item, sources), mut more) = (Instant::now(), &local[0], None);
+            worker.request(Job { generation: 1, item: *item, size: zoom, part: Part::Zoom, sources: sources.clone(), also: None, ticket: 0 });
+            while more.is_none() && tidied.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_micros(200));
+                let done = worker.done.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
+                more = done.iter().any(|icon| icon.item == *item).then(|| tidied.elapsed());
+            }
+            missing += more.is_none() as u32;
+            let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+            missing += (local.len() - came) as u32;
+            said.push_str(&format!(
+                "\n  icons, {name}: first after {:.1} ms, {came} of {} within {:.1} ms ({empty} without a picture; {} on a network place asked for first); one more, behind a tidying of the cache, {}",
+                first.map_or(f64::NAN, ms),
+                local.len(),
+                ms(all),
+                remote.len(),
+                more.map_or("never came".to_string(), |time| format!("after {:.1} ms", ms(time))),
+            ));
+        }
+        let _ = std::fs::remove_dir_all(cache);
+        (said, missing)
+    }
+
+    fn bench(&mut self, warm_up: u32, frames: u32) -> Result<Bench> {
+        let zoom_px = self.layout.geo.hover_icon as u32;
+        let loader = IconLoader::new(Some(self.home.icon_cache()))?;
+        for item in self.items.iter_mut().filter(|item| !item.cfg.is_separator()) {
+            item.zoom = loader.load(&item.sources, zoom_px).map(|p| self.renderer.bitmap(&p)).transpose()?;
+        }
+        let icons: Vec<usize> = (0..self.items.len()).filter(|&i| !self.items[i].cfg.is_separator()).collect();
+        let g = self.layout.geo;
+        let started = system::health();
+        let settings = self.settings.clone();
+        let mut timings = Vec::new();
+        let mut skipped = Vec::new();
+
+        // The pointer going along the icons in sight and back, once every three seconds.
+        let along = |dock: &Dock, f: u32| {
+            let (from, to) = dock.layout.view_span();
+            let (from, to) = (from.max(g.panel_left), to.min(g.panel_left + g.panel_w));
+            let t = (f % 360) as f32 / 180.0;
+            from + (to - from) * if t < 1.0 { t } else { 2.0 - t }
+        };
+        let point = |dock: &mut Dock, f: u32| {
+            let (x, y) = (along(dock, f), dock.layout.geo.pad_top + dock.layout.geo.icon / 2.0);
+            dock.hovered = dock.layout.hit_test(x, y);
+            dock.pointer_along = x;
+            dock.on_separator = dock.hovered.is_none() && dock.layout.separator_at(x, y).is_some();
+        };
+        let sweeps = [
+            ("pointing", (|_| {}) as fn(&mut DockSettings)),
+            ("pointing, a glow and its afterglow", |s| (s.hover_glow, s.afterglow) = (HoverGlow::Icon, true)),
+            ("magnifying", |s| s.hover_zoom = HoverZoom::Magnify),
+            ("magnifying in place", |s| s.hover_zoom = HoverZoom::Flat),
+            ("magnifying, icons swinging", |s| (s.hover_zoom, s.hover_move) = (HoverZoom::Magnify, HoverMove::Swing)),
+            ("pointing, animation effects off", |_| {}),
+        ];
+        if icons.is_empty() {
+            skipped.push("pointing, magnifying and clicking (the dock has no icons)");
+        } else {
+            for (name, set) in sweeps {
+                set(&mut self.settings);
+                self.reduced_motion = name.ends_with("off");
+                timings.push(self.time(name, warm_up, frames, point));
+                self.reduced_motion = false;
+                self.settings = settings.clone();
+            }
+            // Leaving the dock and coming back, every fifth of a second: the glows left behind fade.
+            (self.settings.hover_glow, self.settings.afterglow) = (HoverGlow::Icon, true);
+            timings.push(self.time("glows fading", warm_up, frames, |dock, f| {
+                if f % 48 < 24 { point(dock, f * 7) } else { (dock.hovered, dock.on_separator) = (None, false) }
+            }));
+            self.settings = settings.clone();
+            // Clicks: each effect in turn, on the icons in sight one after the other.
+            let effects = [LaunchEffect::Bounce, LaunchEffect::Glow, LaunchEffect::Swing, LaunchEffect::Spin, LaunchEffect::Flip, LaunchEffect::Zoom];
+            timings.push(self.time("click effects", warm_up, frames, |dock, f| {
+                if f.is_multiple_of(30) {
+                    point(dock, f * 3);
+                    dock.settings.launch_effect = effects[(f / 30) as usize % effects.len()];
+                    if let Some(index) = dock.hovered {
+                        dock.launch_effect(index);
+                    }
+                }
+            }));
+            self.settings = settings.clone();
+        }
+        if self.layout.scroll.is_some() {
+            let (shown, far) = (self.scroll_shown, self.layout.max_offset());
+            timings.push(self.time("scrolling", warm_up, frames, |dock, _| {
+                if dock.scroll_since.is_none() {
+                    dock.scroll_from = dock.scroll_shown;
+                    dock.scroll_target = if dock.scroll_target > 0.0 { 0.0 } else { far };
+                    dock.scroll_since = Some(Instant::now());
+                }
+            }));
+            self.scroll_since = None;
+            (self.scroll_target, self.scroll_shown) = (shown, shown);
+            self.layout.set_offset(shown);
+        } else {
+            skipped.push("scrolling (every icon is in sight)");
+        }
+        let (offset, now) = (self.scroll_target, Instant::now());
+        match self.with_plan(|plan| Resize::new(plan, layout::End::Far, 0.0, plan.at_rest(), offset, false, g.scale)) {
+            Some(mut pull) => {
+                // An end pulled in by a third of the dock and back out, once every three seconds.
+                pull.pull(0.0, now);
+                self.resize = Some(Resizing { pull, held: true, at: 0.0, changed: true });
+                timings.push(self.time("dragging an end", warm_up, frames, |dock, f| {
+                    let t = (f % 360) as f32 / 180.0;
+                    if let Some(resize) = &mut dock.resize {
+                        resize.at = -g.panel_w / 6.0 * if t < 1.0 { t } else { 2.0 - t };
+                        resize.pull.pull(resize.at, Instant::now());
+                        resize.changed = true;
+                    }
+                }));
+                self.resize = None;
+                self.apply_layout();
+            }
+            None => skipped.push("dragging an end (there's one length only)"),
+        }
+        let slide = |dock: &mut Dock, f: u32| {
+            let t = (f % 240) as f32 / 120.0;
+            dock.reveal = if t < 1.0 { t } else { 2.0 - t };
+            dock.reveal_target = dock.reveal;
+        };
+        self.slide_by_moving = false;
+        timings.push(self.time("sliding, drawn again", warm_up, frames, slide));
+        self.slide_by_moving = true;
+        timings.push(self.time("sliding, only the window moving", warm_up, frames, slide));
+
+        let failed = timings.iter().map(|timing| timing.failed).sum();
+        let mut report = format!(
+            "bench: {} items ({} icons), window {}x{} px, icon {} px, zoom {} px, {warm_up} frames to warm up before each part",
+            self.items.len(),
+            icons.len(),
+            g.win_w,
+            g.win_h,
+            g.icon,
+            g.hover_icon,
+        );
+        let mut csv = String::from("part,frame,step_ms,draw_ms,show_ms\n");
+        for timing in &timings {
+            report.push_str(&format!("\n  {}", timing.line()));
+            for (f, [step, draw, show]) in timing.frames.iter().enumerate() {
+                csv.push_str(&format!("\"{}\",{f},{step:.4},{draw:.4},{show:.4}\n", timing.name));
+            }
+        }
+        for what in skipped {
+            report.push_str(&format!("\n  not measured: {what}"));
+        }
+        if icons.is_empty() {
+            report.push_str("\n  not measured: icons coming (there are none)");
+        }
+        report.push_str(&format!("\n  started with {started}; ended with {}", system::health()));
+        Ok(Bench { report, frames: csv, failed })
+    }
+
+    /// Times `frames` frames after `warm_up` untimed ones, `before` each of them moving what this
+    /// part is about. All the way out unless `before` says otherwise.
+    fn time(&mut self, name: &'static str, warm_up: u32, frames: u32, mut before: impl FnMut(&mut Dock, u32)) -> Timing {
+        (self.reveal, self.reveal_target) = (1.0, 1.0);
+        let mut timing = Timing { name, frames: Vec::with_capacity(frames as usize), at_rest: 0, failed: 0, error: None, cpu: None };
+        let mut used = None;
+        for f in 0..warm_up + frames {
+            if f == warm_up {
+                used = system::cpu_ms();
+            }
+            before(self, f);
+            let t0 = Instant::now();
+            let redraw = self.step(t0, 1.0 / 120.0);
+            let t1 = Instant::now();
+            if !redraw && self.reveal == 1.0 {
+                timing.at_rest += (f >= warm_up) as u32;
+                continue;
+            }
+            let drawn = if redraw { self.draw() } else { Ok(()) };
+            let t2 = Instant::now();
+            let shown = drawn.and_then(|()| match self.hwnd {
+                Some(hwnd) if redraw => self.renderer.present(hwnd, self.win_x, self.monitor.top - 2000),
+                _ => {
+                    self.move_window();
+                    Ok(())
+                }
+            });
+            let t3 = Instant::now();
+            match shown {
+                Ok(()) if f >= warm_up => timing.frames.push([t1 - t0, t2 - t1, t3 - t2].map(|part| part.as_secs_f64() * 1000.0)),
+                Ok(()) => {}
+                Err(e) => {
+                    timing.failed += 1;
+                    timing.error.get_or_insert_with(|| e.to_string());
+                }
+            }
+        }
+        timing.cpu = used.zip(system::cpu_ms()).map(|(before, after)| after - before);
+        // Nothing left moving for the next part.
+        (self.hovered, self.on_separator, self.wave) = (None, false, Wave::default());
+        for item in &mut self.items {
+            (item.hover_t, item.after, item.bounce_start, item.pulse_start, item.shake_start) = (0.0, 0.0, None, None, None);
+            item.stop_moving();
+        }
+        timing
+    }
 }
 
 /// Memory check (`--churn N`): loads every icon cold, round after round, and reports how private
@@ -8046,21 +9376,26 @@ pub fn churn(config: Config, home: Home, rounds: u32) -> Result<String> {
         ));
     }
     let pixels: Vec<icons::Pixels> = dock.items.iter().filter_map(|item| loader.load(&item.sources, size)).collect();
-    let mut phase = |name: &str, dock: &mut Dock, after_round: &dyn Fn(&mut Dock)| {
+    if pixels.is_empty() {
+        return Err(Error::new(E_FAIL, "there's no icon on this dock to load"));
+    }
+    let mut phase = |name: &str, dock: &mut Dock, after_round: &dyn Fn(&mut Dock) -> Result<()>| -> Result<()> {
         let before = system::private_mb();
         for _ in 0..rounds {
-            let bitmaps: Vec<ID2D1Bitmap> = pixels.iter().filter_map(|p| dock.renderer.bitmap(p).ok()).collect();
+            let bitmaps = pixels.iter().map(|p| dock.renderer.bitmap(p)).collect::<Result<Vec<ID2D1Bitmap>>>()?;
             drop(bitmaps);
-            after_round(dock);
+            after_round(dock)?;
         }
         let after = system::private_mb();
         report.push_str(&format!("  bitmaps, {name}: {:+.2} MB over {} bitmaps\n", after - before, pixels.len() as u32 * rounds));
+        Ok(())
     };
-    phase("hidden, nothing else", &mut dock, &|_| {});
-    phase("hidden, settle() each round", &mut dock, &|dock| dock.renderer.settle());
-    phase("shown, a full frame each round", &mut dock, &|dock| {
-        let _ = dock.draw();
-    });
+    phase("hidden, nothing else", &mut dock, &|_| Ok(()))?;
+    phase("hidden, settle() each round", &mut dock, &|dock| {
+        dock.renderer.settle();
+        Ok(())
+    })?;
+    phase("shown, a full frame each round", &mut dock, &|dock| dock.draw())?;
     let before = system::private_mb();
     dock.renderer.release();
     let freed = system::private_mb() - before;
@@ -8074,6 +9409,9 @@ pub fn churn(config: Config, home: Home, rounds: u32) -> Result<String> {
 /// when it hides. No window, so it runs anywhere. Reports memory and the heaps before and after.
 pub fn hover_churn(config: Config, home: Home, rounds: u32) -> Result<String> {
     let mut dock = Dock::new(None, config, home.clone(), None, Mode::Normal)?;
+    if dock.items.iter().all(|item| item.cfg.is_separator()) {
+        return Err(Error::new(E_FAIL, "there's no icon on this dock to point at"));
+    }
     dock.settings.hover_glow = HoverGlow::Icon;
     dock.relayout();
     let cache = home.icon_cache();
@@ -8083,7 +9421,7 @@ pub fn hover_churn(config: Config, home: Home, rounds: u32) -> Result<String> {
         let tint = pixels.as_ref().and_then(icons::main_colour);
         let sources = dock.items[index].sources.clone();
         dock.tints.insert(sources, tint);
-        dock.items[index].base = pixels.and_then(|p| dock.renderer.bitmap(&p).ok());
+        dock.items[index].base = pixels.map(|p| dock.renderer.bitmap(&p)).transpose()?;
     }
     let steps = 6;
     let (start_mb, start_heap) = (system::private_mb(), system::heap_and_threads());
@@ -8092,7 +9430,7 @@ pub fn hover_churn(config: Config, home: Home, rounds: u32) -> Result<String> {
         for index in 0..dock.items.len() {
             if dock.items[index].zoom.is_none() {
                 if let Some(pixels) = icons::cached(&cache, &dock.items[index].sources, zoom_px) {
-                    dock.items[index].zoom = dock.renderer.bitmap(&pixels).ok();
+                    dock.items[index].zoom = Some(dock.renderer.bitmap(&pixels)?);
                     dock.zoom_lru.retain(|&i| i != index);
                     dock.zoom_lru.push_back(index);
                     while dock.zoom_lru.len() > ZOOM_KEEP {
@@ -8107,7 +9445,7 @@ pub fn hover_churn(config: Config, home: Home, rounds: u32) -> Result<String> {
                 for (k, item) in dock.items.iter_mut().enumerate() {
                     item.hover_t = if k == index { step as f32 / steps as f32 } else { (item.hover_t - 1.0 / steps as f32).max(0.0) };
                 }
-                let _ = dock.draw();
+                dock.draw()?;
                 frames += 1;
             }
         }
@@ -8154,6 +9492,14 @@ pub fn snapshot(config: Config, home: Home, dir: &Path) -> Result<()> {
         long_named
     };
     let group_home = home.clone();
+    // An end of the dock being dragged: five icons at a time, of a few more than that.
+    let sized = {
+        let mut sized = config.clone();
+        sized.dock.icons_at_a_time = 5;
+        let apps: Vec<ItemConfig> = sized.items.iter().filter(|item| item.kind != Kind::Separator).cloned().collect();
+        sized.items = apps.iter().cycle().take(14).cloned().collect();
+        sized
+    };
     std::fs::create_dir_all(dir).map_err(io)?;
     let mut dock = Dock::new(None, config, home, None, Mode::Normal)?;
     dock.relayout();
@@ -8192,6 +9538,45 @@ pub fn snapshot(config: Config, home: Home, dir: &Path) -> Result<()> {
         dock.draw()?;
         dock.renderer.save_bmp(&dir.join("2d-glow-pulse.bmp")).map_err(io)?;
         dock.items[index].pulse_start = None;
+    }
+    // The effects, on each edge: the icons magnified (the dock longer, then as long as it was), and
+    // each movement at a telling moment, all at once along the dock.
+    for (edge, name) in [(Edge::Top, "top"), (Edge::Bottom, "bottom"), (Edge::Left, "side")] {
+        let mut config = sized.clone();
+        (config.dock.edge, config.dock.icons_at_a_time, config.dock.hover_zoom) = (edge, 0, HoverZoom::Magnify);
+        config.dock.launch_effect = LaunchEffect::Zoom;
+        let mut dock = Dock::new(None, config, group_home.clone(), None, Mode::Normal)?;
+        dock.relayout();
+        (dock.reveal, dock.reveal_target) = (1.0, 1.0);
+        if let Ok(loader) = IconLoader::new(None) {
+            let zoom_px = dock.layout.geo.hover_icon as u32;
+            for index in 0..dock.items.len() {
+                let pixels = loader.load(&dock.items[index].sources, zoom_px);
+                dock.items[index].zoom = pixels.and_then(|p| dock.renderer.bitmap(&p).ok());
+            }
+        }
+        let (middle, g) = (dock.items.len() / 2, dock.layout.geo);
+        let at = dock.layout.slot_of(middle).map_or(0.0, |slot| slot.center(&g)) + 0.2 * g.icon;
+        dock.hovered = Some(middle);
+        dock.items[middle].hover_t = 1.0;
+        for (spread, kind) in [(1.0, "magnify"), (0.0, "flat")] {
+            dock.wave = Wave { level: 1.0, at, spread };
+            dock.draw()?;
+            dock.renderer.save_bmp(&dir.join(format!("2e-{kind}-{name}.bmp"))).map_err(io)?;
+        }
+        dock.wave = Wave::default();
+        dock.settings.hover_zoom = HoverZoom::One;
+        (dock.hovered, dock.items[middle].hover_t) = (None, 0.0);
+        let now = Instant::now();
+        let moments = [(Move::Jump, 0.36), (Move::Rock, 0.12), (Move::Swing, 0.12), (Move::Squish, 0.15), (Move::Spin, 0.3), (Move::Flip, 0.35), (Move::ZoomAway, 0.2)];
+        for (k, (what, p)) in moments.into_iter().enumerate() {
+            if let Some(item) = dock.items.get_mut(2 * k) {
+                item.hover_t = 1.0;
+                item.moving = now.checked_sub(what.lasts().mul_f32(p)).map(|since| Moving { what, since, clicked: true });
+            }
+        }
+        dock.draw()?;
+        dock.renderer.save_bmp(&dir.join(format!("2f-movements-{name}.bmp"))).map_err(io)?;
     }
     dock.reveal = 0.5;
     dock.draw()?;
@@ -8236,6 +9621,25 @@ pub fn snapshot(config: Config, home: Home, dir: &Path) -> Result<()> {
         }
     }
 
+    for (edge, name) in [(Edge::Top, "7-end-dragged.bmp"), (Edge::Bottom, "7b-end-dragged-bottom.bmp"), (Edge::Left, "7c-end-dragged-side.bmp")] {
+        let mut sized = sized.clone();
+        sized.dock.edge = edge;
+        let mut dock = Dock::new(None, sized, group_home.clone(), None, Mode::Normal)?;
+        dock.relayout();
+        (dock.reveal, dock.reveal_target) = (1.0, 1.0);
+        let (scale, now) = (dock.layout.geo.scale, Instant::now());
+        if let Some(mut pull) = dock.with_plan(|plan| Resize::new(plan, layout::End::Far, 0.0, plan.at_rest(), 0.0, true, scale)) {
+            pull.pull(50.0 * scale, now);
+            let text = tr!("{count} at a time", count = pull.picked().map_or(0, |rest| rest.icons));
+            dock.length_note = Some(LengthNote { text: text.encode_utf16().collect(), end: layout::End::Far, leaving: false, shown: 1.0 });
+            dock.resize = Some(Resizing { pull, held: true, at: 0.0, changed: true });
+            dock.step_resize(now);
+            dock.end_grips = dock.end_grip_goal();
+            dock.draw()?;
+            dock.renderer.save_bmp(&dir.join(name)).map_err(io)?;
+        }
+    }
+
     let mut dock = Dock::new(None, grouped, group_home.clone(), None, Mode::Normal)?;
     dock.relayout();
     dock.reveal = 1.0;
@@ -8267,6 +9671,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_change_in_the_recycle_bin_is_looked_at_soon_and_never_lost() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut bin = BinChecks::default();
+        assert!(bin.due(at(0)), "never looked at");
+        bin.begin(at(0));
+        bin.done(true);
+        assert!(!bin.due(at(5_000)), "as the dock comes out: not again so soon");
+        assert!(bin.due(at(10_000)));
+        assert_eq!(bin.wait(at(5_000), true), None, "nothing new");
+
+        // Windows says it changed, 5 seconds after the last look: soon, whatever the 10 seconds.
+        bin.news();
+        assert_eq!(bin.wait(at(5_000), true), Some(BIN_SETTLE));
+        bin.waiting = true;
+        assert_eq!(bin.wait(at(5_100), true), None, "more news doesn't put the look off");
+        bin.waiting = false;
+        assert!(bin.due(at(5_300)));
+        bin.begin(at(5_300));
+        assert!(!bin.stale);
+
+        // It changes again while that look is under way: another once it's done, not at once.
+        bin.news();
+        assert!(!bin.due(at(5_400)), "one at a time");
+        assert_eq!(bin.wait(at(5_400), true), None, "one at a time");
+        bin.done(true);
+        assert_eq!(bin.wait(at(5_800), true), Some(Duration::from_millis(1_500)), "2 s after the last began");
+        assert_eq!(bin.wait(at(9_000), true), Some(BIN_SETTLE));
+    }
+
+    #[test]
+    fn a_hidden_dock_looks_at_the_recycle_bin_only_as_it_comes_out() {
+        let start = Instant::now();
+        let mut bin = BinChecks::default();
+        bin.begin(start);
+        bin.done(true);
+        bin.news();
+        let soon = start + Duration::from_secs(3);
+        assert_eq!(bin.wait(soon, false), None, "hidden: nothing is woken");
+        assert!(bin.due(soon), "coming out 3 seconds after the last look: it changed since, so it looks");
+    }
+
+    #[test]
+    fn a_recycle_bin_windows_cant_answer_about_is_asked_again_a_few_times_only() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut bin = BinChecks::default();
+        let mut waits = Vec::new();
+        loop {
+            bin.begin(now);
+            bin.done(false);
+            let Some(wait) = bin.wait(now, true) else { break };
+            assert!(!bin.due(now), "coming out again at once doesn't ask any sooner");
+            waits.push(wait.as_secs());
+            now += wait;
+            assert!(bin.due(now));
+        }
+        assert_eq!(waits, [4, 8, 16, 32, 64]);
+        assert!(bin.due(now + BIN_CHECK_EVERY), "coming out later looks as ever");
+        assert_eq!(bin.wait(now, false), None);
+        bin.news();
+        assert!(bin.wait(now + Duration::from_secs(5), true).is_some(), "and so does a change");
+        bin.begin(now);
+        bin.done(true);
+        assert_eq!((bin.failed, bin.stale), (0, false), "answered: all is as before");
+    }
+
+    #[test]
     fn what_changed_on_the_dock_is_the_item_added_or_moved() {
         let dock = |names: &str| names.split(' ').map(|name| (Kind::App, name.to_string(), String::new(), String::new(), 0)).collect::<Vec<ItemKey>>();
         let was = dock("a b c d e");
@@ -8296,5 +9768,511 @@ mod tests {
         let along: Vec<u8> = (middle..side).map(|x| alpha(x, middle)).collect();
         assert!(along.windows(2).all(|pair| pair[1] <= pair[0]), "only ever fades outward (no rim): {along:?}");
         assert!(shape.data.chunks_exact(4).all(|p| p[0] == p[3] && p[1] == p[3] && p[2] == p[3]), "white, premultiplied");
+    }
+
+    /// A dock that's never shown, with the Recycle Bin first and two programs after it, and its
+    /// icons' answers in the test's hands.
+    /// A dock drawn without a window, its icons read from their own files.
+    fn dock_for_bench(name: &str, text: &str) -> (Dock, PathBuf) {
+        unsafe { _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) }; // (pictures are read with it)
+        let home = std::env::temp_dir().join(format!("dock-bench-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut dock = Dock::new(None, config::parse(text).unwrap().config, Home::new(home.clone()), None, Mode::Normal).unwrap();
+        dock.relayout();
+        (dock, home)
+    }
+
+    const NOTEPAD: &str = "[[item]]\nname = 'Notepad'\ntarget = 'C:\\Windows\\System32\\notepad.exe'\n";
+
+    #[test]
+    fn a_dock_without_icons_is_timed_for_what_it_has() {
+        for (name, text) in [("empty", ""), ("separators", "[[item]]\nkind = 'separator'\n\n[[item]]\nkind = 'separator'\n")] {
+            let (mut dock, home) = dock_for_bench(name, text);
+            let bench = dock.bench(1, 6).unwrap();
+            assert_eq!(bench.failed, 0, "{name}: {}", bench.report);
+            assert!(bench.report.contains("(0 icons)") && bench.report.contains("not measured: pointing, magnifying and clicking"), "{name}: {}", bench.report);
+            assert!(bench.report.contains("sliding, drawn again: 6 frames, 0 at rest; "), "{name}: {}", bench.report);
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
+
+    #[test]
+    fn every_part_of_the_bench_is_timed_and_leaves_the_dock_as_it_was() {
+        let (mut dock, home) = dock_for_bench("parts", &format!("[dock]\nicons_at_a_time = 4\n\n{}", NOTEPAD.repeat(10)));
+        let settings = dock.settings.clone();
+        let bench = dock.bench(2, 120).unwrap();
+        for part in ["pointing", "pointing, a glow and its afterglow", "magnifying", "magnifying in place", "magnifying, icons swinging", "pointing, animation effects off", "glows fading", "click effects", "scrolling", "dragging an end", "sliding, drawn again", "sliding, only the window moving"] {
+            let timed = bench.frames.lines().filter(|line| line.starts_with(&format!("\"{part}\","))).count();
+            assert!(timed > 0 && bench.report.contains(&format!("\n  {part}: {timed} frames, {} at rest; ", 120 - timed)), "{part}: {}", bench.report);
+        }
+        assert!(bench.failed == 0 && !bench.report.contains("not measured"), "{}", bench.report);
+        assert!(dock.settings == settings && dock.scroll_target == 0.0 && dock.resize.is_none() && !dock.items.iter().any(Item::effect_running));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn frames_that_cant_be_drawn_are_counted_not_timed() {
+        let (mut dock, home) = dock_for_bench("failing", NOTEPAD);
+        (dock.layout.geo.win_w, dock.layout.geo.win_h) = (i32::MAX, i32::MAX); // no buffer that big
+        let timing = dock.time("pointing", 3, 5, |dock, _| dock.items[0].hover_t = 0.5);
+        assert!(timing.failed == 8 && timing.frames.is_empty() && timing.error.is_some(), "{}", timing.line());
+        assert!(timing.line().starts_with("pointing: nothing measured; 8 FAILED ("), "{}", timing.line());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn the_benchs_middle_and_slowest_frames_are_the_real_ones() {
+        let frames = (1..=100).map(|ms| [0.0, ms as f64, 0.5]).collect();
+        let timing = Timing { name: "x", frames, at_rest: 4, failed: 0, error: None, cpu: Some(5000.0) };
+        assert!(timing.line().starts_with("x: 100 frames, 4 at rest; time per frame p50 50.50, p95 95.50, p99 99.50, max 100.50 ms"), "{}", timing.line());
+        assert!(timing.line().ends_with("processor time 50.00 ms/frame; 0 failed"), "{}", timing.line());
+        let one = Timing { name: "one", frames: vec![[1.0, 2.0, 3.0]], at_rest: 0, failed: 0, error: None, cpu: None };
+        assert!(one.line().contains("p50 6.00, p95 6.00, p99 6.00, max 6.00 ms") && one.line().contains("processor time not known"), "{}", one.line());
+    }
+
+    #[test]
+    fn a_memory_check_with_nothing_to_draw_says_so() {
+        for text in ["", "[[item]]\nkind = 'separator'\n"] {
+            let (dock, home) = dock_for_bench("nothing", text);
+            drop(dock);
+            let config = || config::parse(text).unwrap().config;
+            let said = |result: Result<String>| result.map_err(|e| e.message().to_string());
+            assert_eq!(said(hover_churn(config(), Home::new(home.clone()), 1)), Err("there's no icon on this dock to point at".into()));
+            assert_eq!(said(churn(config(), Home::new(home.clone()), 1)), Err("there's no icon on this dock to load".into()));
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
+
+    #[test]
+    fn the_panel_drawn_ahead_is_the_panel_to_the_pixel() {
+        let mut compared = 0;
+        for edge in ["top", "bottom", "left", "right"] {
+            for style in DockStyle::NAMES.iter().map(|(name, _)| name) {
+                for opacity in [100, 45] {
+                    let text = format!("[dock]\nedge = '{edge}'\nstyle = '{style}'\nbackground_opacity = {opacity}\n\n{}", NOTEPAD.repeat(6));
+                    let (mut dock, home) = dock_for_bench("panel", &text);
+                    let (g, ink, panel) = (dock.layout.geo, dock.panel_ink(), dock.panel_picture().unwrap());
+                    let (width, height) = g.window_size();
+                    // At rest, spread out by a wave, and as short as it can be drawn so.
+                    let short = 2.0 * (panel.end - panel.past);
+                    for (left, right) in [(g.panel_left, g.panel_left + g.panel_w), (g.panel_left - 11.0, g.panel_left + g.panel_w + 7.0), (g.panel_left, g.panel_left + short)] {
+                        let (left, right) = (left.round(), right.round());
+                        assert!(panel.fits(left, right), "{edge} {style}");
+                        let mut drawn = |draw: &dyn Fn(&ID2D1DCRenderTarget)| {
+                            dock.renderer.begin(width, height).unwrap();
+                            draw(&dock.renderer.rt);
+                            dock.renderer.end().unwrap();
+                            dock.renderer.shown_pixels().to_vec()
+                        };
+                        let (whole, ahead) = (drawn(&|rt| ink.draw(rt, left, right)), drawn(&|rt| panel.draw(rt, &g, left, right)));
+                        assert!(whole.iter().any(|&byte| byte > 0), "{edge} {style}: nothing drawn");
+                        let off = whole.iter().zip(&ahead).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                        assert_eq!(off, 0, "{edge} {style} at {opacity} %, {left} to {right}: up to {off} of 255 off");
+                        compared += 1;
+                    }
+                    let _ = std::fs::remove_dir_all(home);
+                }
+            }
+        }
+        assert!(compared >= 24, "{compared}");
+    }
+
+    fn dock_with_bin(name: &str) -> (Dock, icons::Held, PathBuf) {
+        let home = std::env::temp_dir().join(format!("dock-bin-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let text = r#"
+[[item]]
+kind = "recycle-bin"
+name = "Recycle Bin"
+
+[[item]]
+name = "Notepad"
+target = 'C:\Windows\notepad.exe'
+
+[[item]]
+name = "Explorer"
+target = 'C:\Windows\explorer.exe'
+"#;
+        let config = config::parse(text).unwrap().config;
+        let mut dock = Dock::new(None, config, Home::new(home.clone()), None, Mode::Normal).unwrap();
+        let (worker, held) = icons::Held::worker();
+        dock.icons = Some(worker);
+        dock.relayout();
+        (dock, held, home)
+    }
+
+    impl Dock {
+        /// Answers with a one-colour icon this many pixels wide, so a test can tell which it is.
+        fn answer(&mut self, job: &Job, side: u32, colour: [u8; 3]) {
+            let [red, green, blue] = colour;
+            let data = [blue, green, red, 255].repeat((side * side) as usize);
+            self.icons.as_ref().unwrap().done.lock().unwrap().push(job.done(Some(icons::Pixels { width: side, height: side, data })));
+            self.receive_icons();
+        }
+
+        fn bin_is(&mut self, full: bool) {
+            *self.bin_result.lock().unwrap() = Some(Ok(full));
+            self.receive_bin_state();
+        }
+    }
+
+    fn width(bitmap: &Option<ID2D1Bitmap>) -> Option<u32> {
+        bitmap.as_ref().map(|b| unsafe { b.GetPixelSize() }.width)
+    }
+
+    const RED: [u8; 3] = [230, 20, 20];
+    const BLUE: [u8; 3] = [20, 20, 230];
+
+    #[test]
+    fn an_older_recycle_bin_icon_never_replaces_a_newer_one() {
+        let (mut dock, held, home) = dock_with_bin("older");
+        let first = held.jobs();
+        assert_eq!(first.iter().map(|job| (job.item, job.part)).collect::<Vec<_>>(), [(0, Part::Base), (1, Part::Base), (2, Part::Base)]);
+        // Pointed at while its empty icon is still on its way, and then it isn't empty any more.
+        dock.request_zoom(0);
+        let zoom = held.jobs().remove(0);
+        dock.bin_is(true);
+        let full = held.jobs();
+        assert_eq!((full[0].item, full[0].part), (0, Part::Base));
+        dock.answer(&full[0], 9, BLUE);
+        assert_eq!(width(&dock.items[0].base), Some(9));
+        let tint = dock.tints.get(&dock.items[0].sources).cloned();
+        dock.answer(&first[0], 7, RED);
+        assert_eq!(width(&dock.items[0].base), Some(9), "the full bin's icon stays");
+        assert_eq!(dock.tints.get(&dock.items[0].sources).cloned(), tint, "and its glow");
+        dock.answer(&zoom, 7, RED);
+        assert_ne!(width(&dock.items[0].zoom), Some(7), "nor is the empty one shown when pointed at");
+        assert!(dock.zoom_lru.is_empty(), "nor counted as one of the big icons kept");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn the_glow_of_a_full_bin_is_never_taken_from_the_empty_ones_icon() {
+        let (mut dock, held, home) = dock_with_bin("tint");
+        let empty = held.jobs().remove(0);
+        dock.bin_is(true);
+        dock.answer(&empty, 7, RED);
+        assert!(!dock.tints.contains_key(&dock.items[0].sources), "the full one's colour isn't known yet");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn the_bin_changing_again_and_again_ends_with_the_last_icon() {
+        let (mut dock, held, home) = dock_with_bin("again");
+        let mut asked = vec![held.jobs().remove(0)];
+        for full in [true, false, true, false] {
+            dock.bin_is(full);
+            asked.push(held.jobs().remove(0));
+        }
+        // The answers in the worst order: the last asked for comes first.
+        let sides = [20, 21, 22, 23, 24];
+        for (job, side) in asked.iter().zip(sides).rev() {
+            dock.answer(job, side, RED);
+        }
+        assert_eq!(width(&dock.items[0].base), Some(24));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn only_icons_still_on_their_way_are_waited_for() {
+        // `stamps_due` is over once every icon asked for has come.
+        let (mut dock, held, home) = dock_with_bin("count");
+        let first = held.jobs();
+        dock.answer(&first[0], 7, RED);
+        dock.answer(&first[1], 7, RED);
+        dock.bin_is(true);
+        let full = held.jobs().remove(0);
+        dock.answer(&full, 9, RED);
+        assert!(dock.stamps_due, "the last program's icon hasn't come");
+        dock.answer(&first[2], 7, RED);
+        assert!(!dock.stamps_due, "now they all have");
+        let _ = std::fs::remove_dir_all(home);
+        // And one that's no longer wanted isn't waited for, nor counted when it comes.
+        let (mut dock, held, home) = dock_with_bin("count-again");
+        let first = held.jobs();
+        dock.bin_is(true);
+        let full = held.jobs().remove(0);
+        dock.answer(&first[1], 7, RED);
+        dock.answer(&first[0], 7, RED);
+        dock.answer(&full, 9, RED);
+        assert!(dock.stamps_due, "the last program's icon hasn't come");
+        dock.answer(&first[2], 7, RED);
+        assert!(!dock.stamps_due);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_bin_windows_cant_answer_about_keeps_its_icon() {
+        let (mut dock, held, home) = dock_with_bin("failed");
+        let first = held.jobs();
+        dock.bin_is(true);
+        let full = held.jobs().remove(0);
+        dock.answer(&full, 9, BLUE);
+        *dock.bin_result.lock().unwrap() = Some(Err(windows::Win32::Foundation::E_UNEXPECTED.into()));
+        dock.receive_bin_state();
+        assert!(dock.bin_full && held.jobs().is_empty(), "still full, as far as anyone knows");
+        assert_eq!(width(&dock.items[0].base), Some(9));
+        assert!(dock.bin_checks.stale && dock.bin_checks.failed == 1, "and asked again later");
+        drop(first);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_bin_that_changes_under_the_pointer_gets_its_new_big_icon_too() {
+        let (mut dock, held, home) = dock_with_bin("pointed");
+        held.jobs();
+        dock.request_zoom(0);
+        let empty = held.jobs().remove(0);
+        dock.bin_is(true);
+        let asked = held.jobs();
+        assert_eq!(asked.iter().map(|job| job.part).collect::<Vec<_>>(), [Part::Base, Part::Zoom]);
+        dock.answer(&asked[1], 30, BLUE);
+        dock.answer(&empty, 31, RED);
+        assert_eq!(width(&dock.items[0].zoom), Some(30));
+        assert_eq!(dock.zoom_lru, [0]);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_bin_taken_off_the_dock_leaves_the_others_icons_alone() {
+        let (mut dock, held, home) = dock_with_bin("removed");
+        let empty = held.jobs().remove(0);
+        dock.bin_is(true);
+        let full = held.jobs().remove(0);
+        dock.items.remove(0);
+        dock.relayout();
+        let _ = held.jobs();
+        let before = width(&dock.items[0].base);
+        dock.answer(&empty, 7, RED);
+        dock.answer(&full, 9, BLUE);
+        assert_eq!(width(&dock.items[0].base), before, "an answer about the bin isn't for what's in its place");
+        assert!(dock.stamps_due, "nor taken for one of theirs");
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_big_icon_made_for_the_old_state_never_crowds_out_another() {
+        let (mut dock, held, home) = dock_with_bin("crowd");
+        held.jobs();
+        dock.request_zoom(1);
+        let notepad = held.jobs().remove(0);
+        dock.answer(&notepad, 30, BLUE);
+        dock.request_zoom(0);
+        let bin = held.jobs().remove(0);
+        dock.bin_is(true);
+        held.jobs();
+        dock.answer(&bin, 30, RED);
+        assert_eq!(dock.zoom_lru, [1], "Notepad's alone");
+        assert_eq!(width(&dock.items[1].zoom), Some(30));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// A dock of twenty programs, ten at a time, that's never shown but saves its changes.
+    fn long_dock(name: &str) -> (Dock, Home) {
+        let dir = std::env::temp_dir().join(format!("dock-length-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = Home::new(dir);
+        let mut text = String::from("version = 1\n\n[dock]\n# mine\nicons_at_a_time = 10 # ten\nspacing = 10\n");
+        for i in 0..20 {
+            text.push_str(&format!("\n[[item]]\nname = \"Item {i}\"\ntarget = 'C:\\Windows\\notepad.exe'\nargs = 'n{i}'\n"));
+        }
+        std::fs::write(home.config(), &text).unwrap();
+        let store = Store::new(&home);
+        let mut dock = Dock::new(None, config::parse(&text).unwrap().config, home.clone(), Some(store), Mode::Normal).unwrap();
+        dock.removed = Some(Removed::new(&home));
+        let (worker, _) = icons::Held::worker();
+        dock.icons = Some(worker);
+        dock.relayout();
+        (dock, home)
+    }
+
+    impl Dock {
+        /// Takes hold of the far end, and drags it to where it would settle on `icons` at a time.
+        fn drag_end_to(&mut self, icons: u32) {
+            let (offset, scale) = (self.scroll_target, self.layout.geo.scale);
+            let mut pull = self.with_plan(|plan| Resize::new(plan, layout::End::Far, 0.0, plan.at_rest(), offset, true, scale)).unwrap();
+            let step = if icons > self.settings.icons_at_a_time { 1.0 } else { -1.0 };
+            let mut along = 0.0;
+            while pull.picked().is_none_or(|rest| rest.icons != icons) {
+                along += step;
+                assert!(f32::abs(along) < 4000.0, "{icons} at a time is out of reach");
+                pull.pull(along, Instant::now());
+            }
+            self.resize = Some(Resizing { pull, held: true, at: along, changed: true });
+        }
+
+        /// The dock as it's drawn once it has settled.
+        fn settle_now(&mut self) -> Option<Action> {
+            self.step_resize(Instant::now());
+            self.finish_resize()
+        }
+
+        fn at_a_time(&self) -> (u32, usize) {
+            (self.settings.icons_at_a_time, self.layout.scroll.as_ref().map_or(0, |s| ((s.view_end - s.view_start) / (self.layout.geo.icon + self.layout.geo.gap)).round() as usize))
+        }
+    }
+
+    fn saved_length(home: &Home) -> Option<u32> {
+        config::read_text(&home.config()).ok().and_then(|text| config::parse(&text).ok()).map(|parsed| parsed.config.dock.icons_at_a_time)
+    }
+
+    impl Dock {
+        /// Waits for what's being saved, and hears what came of it.
+        fn saves_come(&mut self) -> Option<Action> {
+            assert!(self.saves.finish(Duration::from_secs(20)));
+            self.receive_length_saves()
+        }
+    }
+
+    #[test]
+    fn letting_go_of_an_end_never_waits_for_another_windows_save() {
+        let (mut dock, home) = long_dock("busy");
+        assert_eq!(dock.at_a_time(), (10, 10));
+        dock.drag_end_to(12);
+        let busy = crate::store::another_program_saves_in(&home.dir);
+        let since = Instant::now();
+        let said = dock.let_go_of_end(true);
+        let took = since.elapsed();
+        assert!(dock.settle_now().is_none());
+        assert_eq!((dock.at_a_time(), saved_length(&home)), ((12, 12), Some(10)), "settled, and not in the file yet");
+        drop(busy);
+        assert!(said.is_none(), "nothing went wrong yet");
+        assert!(took < Duration::from_millis(500), "the dock stood still for {} ms", took.as_millis());
+        assert!(dock.saves_come().is_none());
+        assert_eq!((dock.at_a_time(), saved_length(&home)), ((12, 12), Some(12)));
+        let text = config::read_text(&home.config()).unwrap();
+        assert!(text.contains("# mine\nicons_at_a_time = 12 # ten\nspacing = 10"), "{text}");
+        assert_eq!(dock.loaded_text, Some(fingerprint(&text)), "read back");
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
+    #[test]
+    fn a_length_that_cant_be_saved_goes_back_and_says_why() {
+        let _alone = store::one_test(); // (a save refused is tried for a second)
+        let (mut dock, home) = long_dock("refused");
+        let set_read_only = |on: bool| {
+            let mut permissions = std::fs::metadata(home.config()).unwrap().permissions();
+            permissions.set_readonly(on);
+            std::fs::set_permissions(home.config(), permissions).unwrap();
+        };
+        dock.drag_end_to(12);
+        set_read_only(true);
+        assert!(dock.let_go_of_end(true).is_none());
+        dock.settle_now();
+        let said = dock.saves_come();
+        set_read_only(false);
+        assert!(matches!(said, Some(Action::Error(why)) if why.starts_with("Couldn't save your dock")));
+        assert_eq!((dock.at_a_time(), saved_length(&home)), ((10, 10), Some(10)));
+        // And an end can be dragged again.
+        dock.drag_end_to(8);
+        dock.let_go_of_end(true);
+        dock.settle_now();
+        dock.saves_come();
+        assert_eq!((dock.at_a_time(), saved_length(&home)), ((8, 8), Some(8)));
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
+    #[test]
+    fn a_second_drag_is_never_undone_by_the_first_ones_save() {
+        let (mut dock, home) = long_dock("second");
+        let busy = crate::store::another_program_saves_in(&home.dir);
+        for icons in [12, 7] {
+            dock.drag_end_to(icons);
+            dock.let_go_of_end(true);
+            dock.settle_now();
+        }
+        // What came of the first is heard while the second is still being held up.
+        dock.length_saved.lock().unwrap().push((dock.length_save.as_ref().unwrap().ticket - 1, LengthSaved::Failed("busy".into())));
+        assert!(dock.receive_length_saves().is_none(), "nothing to say about a length nobody wants any more");
+        assert_eq!(dock.at_a_time(), (7, 7));
+        drop(busy);
+        assert!(dock.saves_come().is_none());
+        assert_eq!((dock.at_a_time(), saved_length(&home)), ((7, 7), Some(7)));
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
+    #[test]
+    fn a_change_made_elsewhere_while_a_length_is_saved_is_kept() {
+        let (mut dock, home) = long_dock("elsewhere");
+        let store = Store::new(&home);
+        // Dock settings has the folder; the end is let go of; Dock settings saves another setting,
+        // and the dock reads it, all before the dock's turn to save.
+        let busy = crate::store::another_program_saves_in(&home.dir);
+        dock.drag_end_to(12);
+        dock.let_go_of_end(true);
+        dock.settle_now();
+        let text = config::read_text(&home.config()).unwrap();
+        std::fs::write(home.config(), text.replace("spacing = 10", "spacing = 14")).unwrap();
+        dock.reload().unwrap();
+        assert_eq!((dock.settings.spacing, dock.settings.icons_at_a_time), (14.0, 12), "the length chosen stays while it's on its way");
+        drop(busy);
+        assert!(dock.saves_come().is_none());
+        assert_eq!((dock.settings.spacing, dock.at_a_time(), saved_length(&home)), (14.0, (12, 12), Some(12)));
+        // The same, and Dock settings chose the length: that's the newer choice.
+        let busy = crate::store::another_program_saves_in(&home.dir);
+        dock.drag_end_to(9);
+        dock.let_go_of_end(true);
+        dock.settle_now();
+        std::thread::sleep(Duration::from_millis(30));
+        let text = config::read_text(store.config_path()).unwrap();
+        std::fs::write(home.config(), text.replace("icons_at_a_time = 12", "icons_at_a_time = 5")).unwrap();
+        drop(busy);
+        assert!(dock.saves_come().is_none());
+        assert_eq!((dock.at_a_time(), saved_length(&home)), ((5, 5), Some(5)));
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
+    #[test]
+    fn a_length_is_saved_only_when_its_wanted_and_the_file_may_change() {
+        let (mut dock, home) = long_dock("unwanted");
+        let text = config::read_text(&home.config()).unwrap();
+        dock.drag_end_to(12);
+        assert!(dock.let_go_of_end(false).is_none(), "Esc, or a right-click");
+        dock.settle_now();
+        assert!(dock.length_save.is_none());
+        dock.drag_end_to(12);
+        dock.mode = Mode::ReadOnly;
+        assert!(matches!(dock.let_go_of_end(true), Some(Action::Error(_))), "a newer dock's file: said at once");
+        dock.settle_now();
+        assert!(dock.length_save.is_none());
+        assert_eq!((dock.at_a_time(), config::read_text(&home.config()).unwrap()), ((10, 10), text));
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
+    #[test]
+    fn a_length_just_chosen_is_saved_before_the_dock_ends() {
+        let (mut dock, home) = long_dock("ending");
+        let busy = crate::store::another_program_saves_in(&home.dir);
+        dock.drag_end_to(12);
+        dock.let_go_of_end(true);
+        assert_eq!(saved_length(&home), Some(10));
+        let free = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(busy);
+        });
+        dock.finish_saves();
+        assert_eq!(saved_length(&home), Some(12));
+        free.join().unwrap();
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
+    #[test]
+    fn a_saved_length_is_read_back_only_when_nothing_is_in_use() {
+        let (mut dock, home) = long_dock("in-use");
+        dock.drag_end_to(12);
+        dock.let_go_of_end(true);
+        dock.settle_now();
+        dock.menu_open = true;
+        assert!(dock.saves_come().is_none());
+        assert!(dock.length_read && dock.loaded_text.is_none(), "not under the open menu");
+        assert!(dock.check_config_now().is_none() && dock.length_read);
+        dock.menu_open = false;
+        assert!(dock.check_config_now().is_none());
+        assert!(!dock.length_read && dock.loaded_text.is_some());
+        assert_eq!(dock.at_a_time(), (12, 12));
+        let _ = std::fs::remove_dir_all(&home.dir);
     }
 }

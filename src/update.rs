@@ -190,34 +190,37 @@ fn get_once(url: &str, follow: bool, limit: usize) -> Result<Reply, String> {
         };
         // Only a found file is read: anything else (GitHub's "not found" page, a redirect) is
         // answered by its status alone.
+        let found = status / 100 == 2;
         let mut body = Vec::new();
         let (mut too_big, mut cut) = (false, false);
-        while status / 100 == 2 {
-            let mut ready = 0u32;
-            if WinHttpQueryDataAvailable(request, &mut ready).is_err() {
-                cut = true;
-                break;
+        if found {
+            loop {
+                let mut ready = 0u32;
+                if WinHttpQueryDataAvailable(request, &mut ready).is_err() {
+                    cut = true;
+                    break;
+                }
+                if ready == 0 {
+                    break;
+                }
+                if body.len() + ready as usize > limit {
+                    too_big = true;
+                    break;
+                }
+                let mut chunk = vec![0u8; ready as usize];
+                let mut read = 0u32;
+                if WinHttpReadData(request, chunk.as_mut_ptr() as *mut c_void, ready, &mut read).is_err() || read == 0 {
+                    cut = true;
+                    break;
+                }
+                body.extend_from_slice(&chunk[..read as usize]);
             }
-            if ready == 0 {
-                break;
-            }
-            if body.len() + ready as usize > limit {
-                too_big = true;
-                break;
-            }
-            let mut chunk = vec![0u8; ready as usize];
-            let mut read = 0u32;
-            if WinHttpReadData(request, chunk.as_mut_ptr() as *mut c_void, ready, &mut read).is_err() || read == 0 {
-                cut = true;
-                break;
-            }
-            body.extend_from_slice(&chunk[..read as usize]);
         }
         close();
         if too_big {
             return Err(tr!("GitHub sent more than a release's file should be, so it wasn't used.").into());
         }
-        if cut || expected.is_some_and(|length| status / 100 == 2 && body.len() != length) {
+        if cut || expected.is_some_and(|length| found && body.len() != length) {
             return Err(said(CUT_OFF));
         }
         Ok(Reply { status, location, body })
@@ -531,6 +534,38 @@ mod tests {
     fn a_download_cut_off_part_way_says_so_rather_than_blaming_the_checksum() {
         let url = serve(1, |_, _| b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nonly part".to_vec());
         assert_eq!(get(&format!("{url}/file"), true, 4096).err().as_deref(), Some(CUT_OFF));
+    }
+
+    #[test]
+    fn a_download_is_whole_or_says_what_went_wrong() {
+        const LIMIT: usize = 4096;
+        let whole = |status: &str, length: &str, body: &[u8]| {
+            let mut reply = format!("HTTP/1.1 {status}\r\n{length}Connection: close\r\n\r\n").into_bytes();
+            reply.extend_from_slice(body);
+            reply
+        };
+        let url = serve(9, move |path, _| match path {
+            "/said" => whole("200 OK", "Content-Length: 5\r\n", b"hello"),
+            "/unsaid" => whole("200 OK", "", b"hello"),
+            "/empty" => whole("200 OK", "Content-Length: 0\r\n", b""),
+            "/nothing" => whole("204 No Content", "", b""),
+            "/full" => whole("200 OK", "", &[7; LIMIT]),
+            "/over" => whole("200 OK", "", &[7; LIMIT + 1]),
+            "/short" => whole("200 OK", "Content-Length: 6\r\n", b"hello"),
+            // Two pieces promised, the second cut off in the middle.
+            "/broken" => whole("200 OK", "Transfer-Encoding: chunked\r\n", b"5\r\nhello\r\n5\r\nwo"),
+            _ => whole("500 Oops", "Content-Length: 5\r\n", b"sorry"),
+        });
+        let ask = |path: &str| get(&format!("{url}{path}"), true, LIMIT).map(|reply| (reply.status, reply.body.len()));
+        assert_eq!(ask("/said"), Ok((200, 5)));
+        assert_eq!(ask("/unsaid"), Ok((200, 5)), "the end is where the server stops");
+        assert_eq!(ask("/empty"), Ok((200, 0)));
+        assert_eq!(ask("/nothing"), Ok((204, 0)));
+        assert_eq!(ask("/full"), Ok((200, LIMIT)), "as much as is allowed");
+        assert!(ask("/over").is_err_and(|e| e.starts_with("GitHub sent more")), "one byte more isn't");
+        assert_eq!(ask("/short"), Err(CUT_OFF.to_string()));
+        assert_eq!(ask("/broken"), Err(CUT_OFF.to_string()));
+        assert_eq!(ask("/error"), Ok((500, 0)), "answered by its status, its page not read");
     }
 
     #[test]

@@ -16,7 +16,7 @@
 //!
 //! Built from dialog templates (assets\desktop-dock.rc), so Windows scales them for the display.
 
-use crate::config::{self, DockLook, DockSettings, DockStyle, Edge, HoverGlow, ItemConfig, Kind, LaunchEffect, Overflow, RunState, StayOut, View};
+use crate::config::{self, DockLook, DockSettings, DockStyle, Edge, HoverGlow, HoverMove, HoverZoom, ItemConfig, Kind, LaunchEffect, Overflow, RunState, StayOut, View};
 use crate::edit::{self, Spot};
 use crate::home::Home;
 use crate::icons::{self, IconLoader, IconSource, Pixels};
@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime};
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, HBITMAP, HDC, InvalidateRect, SelectObject,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, FillRect, HBITMAP, HDC, InvalidateRect, MapWindowPoints, SelectObject,
     SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
@@ -43,7 +43,7 @@ use windows::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, CheckDlgButton, DRAWITEMSTRUCT, HIMAGELIST, HKCOMB_NONE, HKCOMB_S, HKM_GETHOTKEY, HKM_SETHOTKEY, HKM_SETRULES,
     ICC_BAR_CLASSES, ICC_HOTKEY_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES,
     ILC_COLOR32, INITCOMMONCONTROLSEX, ImageList_Add, ImageList_Create, InitCommonControlsEx, IsDlgButtonChecked, LIST_VIEW_ITEM_FLAGS,
-    LIST_VIEW_ITEM_STATE_FLAGS, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
     LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMCOUNT, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW, LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_EX_FULLROWSELECT,
     LVSIL_SMALL, MEASUREITEMSTRUCT, NMHDR, NMLISTVIEW, NMLVKEYDOWN,
@@ -51,7 +51,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey, VK_DELETE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CreateDialogParamW, CreatePopupMenu, DestroyMenu, DestroyWindow,
+    AppendMenuW, GW_CHILD, GW_HWNDNEXT, GetWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CreateDialogParamW, CreatePopupMenu, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowExW, FindWindowW, GetClientRect, GetDlgCtrlID, GetDlgItem, GetDlgItemTextW, GetMessageW, GetPropW,
     GetWindowRect, HMENU, IDCANCEL, IDOK, IsDialogMessageW, IsIconic, IsWindowVisible, KillTimer, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, MF_POPUP, MF_SEPARATOR,
     MF_STRING, MSG, MapDialogRect, PostMessageW, PostQuitMessage, RemovePropW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOZORDER, SendMessageW,
@@ -72,6 +72,7 @@ const IDD_VERSIONS: usize = 106;
 const IDD_FILES: usize = 107;
 const IDD_ABOUT: usize = 109;
 const IDD_SCREEN: usize = 112;
+const IDD_EFFECTS: usize = 113;
 const IDC_SECTIONS: i32 = 1001;
 /// The chosen section's title, above its page.
 const IDC_TITLE: i32 = 1004;
@@ -122,11 +123,16 @@ const IDC_LAUNCH_EFFECT: i32 = 1314;
 const IDC_LOOK: i32 = 1315;
 const IDC_HOVER_GLOW: i32 = 1316;
 const IDC_LANGUAGE: i32 = 1317;
+const IDC_HOVER_ZOOM: i32 = 1318;
+const IDC_HOVER_MOVE: i32 = 1319;
+const IDC_AFTERGLOW: i32 = 1320;
 const IDC_LOCKED: i32 = 1411;
 const IDC_STARTUP: i32 = 1412;
 const IDC_RESTING: i32 = 1413;
 const IDC_DOUBLE_CLICK: i32 = 1414;
 const IDC_TRAY_ICON: i32 = 1415;
+const IDC_LOCK_NOTE: i32 = 1416;
+const IDC_DELAYS_NOTE: i32 = 1417;
 const IDC_REMOVED_LIST: i32 = 1501;
 const IDC_PUT_BACK: i32 = 1502;
 const IDC_FORGET: i32 = 1503;
@@ -137,6 +143,7 @@ const IDC_SNAPSHOT: i32 = 1603;
 const IDC_OPEN_BACKUPS: i32 = 1604;
 const IDC_FOLDER: i32 = 1701;
 const IDC_SIZES: i32 = 1702;
+const IDC_MOVE_NOTE: i32 = 1710;
 const IDC_OPEN_FOLDER: i32 = 1703;
 const IDC_EDIT_CONFIG: i32 = 1704;
 const IDC_RELOAD: i32 = 1705;
@@ -202,8 +209,9 @@ const NEW_GROUP_NAME: &str = n!("New group");
 /// The settings window's sections, in the order listed (their names in English, shown in the
 /// language in use); each is a page beside the list. The number is its symbol in Windows'
 /// symbol font (Segoe Fluent Icons).
-const SECTIONS: [(&str, usize, u16); 8] = [
+pub(crate) const SECTIONS: [(&str, usize, u16); 9] = [
     (n!("Look"), IDD_LOOK, 0xE790),              // a palette
+    (n!("Effects"), IDD_EFFECTS, 0xF4A5),        // sparkles
     (n!("Behaviour"), IDD_BEHAVIOUR, 0xE713),    // a gear
     (n!("Screen"), IDD_SCREEN, 0xE7F4),          // a monitor
     (n!("Items"), IDD_ITEMS, 0xE71D),            // a grid of apps
@@ -214,13 +222,24 @@ const SECTIONS: [(&str, usize, u16); 8] = [
 ];
 /// Where the pages go in the settings window, in dialog units (left, top, right, bottom): right of
 /// the section list, under the title (desktop-dock.rc, dialog 100).
-const PAGE_AREA: (i32, i32, i32, i32) = (110, 26, 480, 272);
-const SECTION_SCREEN: usize = 2;
-const SECTION_ITEMS: usize = 3;
-const SECTION_REMOVED: usize = 4;
-const SECTION_VERSIONS: usize = 5;
-const SECTION_FILES: usize = 6;
-const SECTION_ABOUT: usize = 7;
+const PAGE_AREA: (i32, i32, i32, i32) = (118, 30, 484, 270);
+/// Where the status line goes, up to two lines of it, level with the buttons beside it.
+const STATUS_AREA: (i32, i32, i32, i32) = (118, 275, 328, 295);
+const SECTION_BEHAVIOUR: usize = 2;
+const SECTION_SCREEN: usize = 3;
+const SECTION_ITEMS: usize = 4;
+const SECTION_REMOVED: usize = 5;
+const SECTION_VERSIONS: usize = 6;
+const SECTION_FILES: usize = 7;
+const SECTION_ABOUT: usize = 8;
+/// Texts that need less room at times than their page keeps for them (another language, or
+/// nothing to say): what's below them moves up by the lines they leave free, so the gap under
+/// them stays the same. Their page, their number, and the lines there's room for; from the top of
+/// a page down.
+const NOTES: [(usize, i32, i32); 4] =
+    [(SECTION_BEHAVIOUR, IDC_DELAYS_NOTE, 3), (SECTION_BEHAVIOUR, IDC_LOCK_NOTE, 2), (SECTION_SCREEN, IDC_SCREEN_NOTE, 3), (SECTION_FILES, IDC_MOVE_NOTE, 3)];
+/// A line of text on a page, in dialog units.
+const LINE_UNITS: i32 = 10;
 // The Screen page.
 const IDC_SCREEN_LIST: i32 = 2101;
 const IDC_SCREEN_NOTE: i32 = 2102;
@@ -232,6 +251,12 @@ const IDC_OVERFLOW: i32 = 2108;
 /// A folder showing what's inside: how many across, and rows before it scrolls.
 const IDC_FOLDER_COLUMNS: i32 = 2109;
 const IDC_FOLDER_ROWS: i32 = 2110;
+/// The × between the two.
+const IDC_FOLDER_BY: i32 = 2113;
+/// How many icons show at a time ("as many as fit", or a number), and whether the dock's ends can
+/// be dragged to change that.
+const IDC_ICONS_AT_A_TIME: i32 = 2111;
+const IDC_DRAG_TO_RESIZE: i32 = 2112;
 const IDC_TASKBAR_SETTINGS: i32 = 2107;
 /// The shortcut box (a hotkey control) changed.
 const EN_CHANGE: u32 = 0x0300;
@@ -388,6 +413,8 @@ struct Settings {
     /// The settings window's section pages, and which one shows.
     pages: Vec<HWND>,
     section: usize,
+    /// How far what's under each of `NOTES` has moved up, in dialog units.
+    raised: [i32; NOTES.len()],
     /// A slider has moved and isn't saved yet.
     sliders_pending: bool,
     /// What the dock was last asked to show while a slider moved (so it isn't asked twice).
@@ -609,6 +636,33 @@ fn same_properties(a: &ItemConfig, b: &ItemConfig) -> bool {
 }
 
 /// How a folder's choice is written in dock.toml, in the choice's order.
+/// The effects a list offers, in its order, and their names there.
+pub const HOVER_ZOOMS: &[(HoverZoom, &str)] = &[(HoverZoom::One, n!("One icon")), (HoverZoom::Magnify, n!("Magnify")), (HoverZoom::Flat, n!("Flat magnify"))];
+pub const HOVER_MOVES: &[(HoverMove, &str)] = &[
+    (HoverMove::None, n!("None")),
+    (HoverMove::Jump, n!("Jump")),
+    (HoverMove::Rock, n!("Rock")),
+    (HoverMove::Swing, n!("Swing")),
+    (HoverMove::Squish, n!("Squish")),
+];
+pub const LAUNCH_EFFECTS: &[(LaunchEffect, &str)] = &[
+    (LaunchEffect::None, n!("None")),
+    (LaunchEffect::Bounce, n!("Bounce")),
+    (LaunchEffect::Glow, n!("Glow pulse")),
+    (LaunchEffect::Jump, n!("Jump")),
+    (LaunchEffect::Rock, n!("Rock")),
+    (LaunchEffect::Swing, n!("Swing")),
+    (LaunchEffect::Squish, n!("Squish")),
+    (LaunchEffect::Spin, n!("Spin")),
+    (LaunchEffect::Flip, n!("Flip")),
+    (LaunchEffect::Zoom, n!("Zoom away")),
+];
+
+/// Where a list has `value` (its first line if it hasn't).
+fn listed<T: PartialEq>(choices: &[(T, &str)], value: T) -> usize {
+    choices.iter().position(|(choice, _)| *choice == value).unwrap_or(0)
+}
+
 fn view_word(choice: usize) -> &'static str {
     match choice {
         1 => "grid",
@@ -685,7 +739,8 @@ fn columns(list: HWND, shares: &[f32]) {
 fn column_titles(list: HWND, titles: &[&str]) {
     for (k, title) in titles.iter().enumerate() {
         let mut wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let column = LVCOLUMNW { mask: LVCF_TEXT, pszText: PWSTR(wide.as_mut_ptr()), ..Default::default() };
+        // (Its alignment as well: without it, a column made without a title never shows one.)
+        let column = LVCOLUMNW { mask: LVCF_FMT | LVCF_TEXT, fmt: LVCFMT_LEFT, pszText: PWSTR(wide.as_mut_ptr()), ..Default::default() };
         unsafe {
             SendMessageW(list, LVM_SETCOLUMNW, Some(WPARAM(k)), Some(LPARAM(&column as *const _ as isize)));
         }
@@ -723,7 +778,9 @@ fn fixed_texts(window: HWND, pages: &[HWND], page: HWND) {
             }
         }
     };
-    combo(IDC_LAUNCH_EFFECT, &[tr!("None"), tr!("Bounce"), tr!("Glow pulse")]);
+    combo(IDC_HOVER_ZOOM, &HOVER_ZOOMS.iter().map(|(_, name)| text::t(name)).collect::<Vec<_>>());
+    combo(IDC_HOVER_MOVE, &HOVER_MOVES.iter().map(|(_, name)| text::t(name)).collect::<Vec<_>>());
+    combo(IDC_LAUNCH_EFFECT, &LAUNCH_EFFECTS.iter().map(|(_, name)| text::t(name)).collect::<Vec<_>>());
     combo(IDC_LOOK, &[tr!("Light"), tr!("Dark"), tr!("Glass"), tr!("Frosted"), tr!("Capsule")]);
     combo(IDC_SHOW_LABELS, &[tr!("Never"), tr!("On hover"), tr!("Always")]);
     combo(
@@ -737,6 +794,10 @@ fn fixed_texts(window: HWND, pages: &[HWND], page: HWND) {
     combo(IDC_RUN, &[tr!("Normal window"), tr!("Minimised"), tr!("Maximised")]);
     // In `view_word`'s order.
     combo(IDC_VIEW, &[tr!("Open the folder"), tr!("Show what's inside"), tr!("Show what's inside, without scrolling"), tr!("Show what's inside as a list")]);
+    // As many icons at a time as fit, then each number.
+    let counts: Vec<String> = (config::ICONS_AT_A_TIME.0..=config::ICONS_AT_A_TIME.1).map(|n| n.to_string()).collect();
+    let counts: Vec<&str> = std::iter::once(tr!("As many as fit")).chain(counts.iter().map(String::as_str)).collect();
+    combo(IDC_ICONS_AT_A_TIME, &counts);
     // A folder's grid: how many across and how many rows (2 to 8).
     let numbers: Vec<String> = (config::FOLDER_GRID.0..=config::FOLDER_GRID.1).map(|n| n.to_string()).collect();
     let sizes: Vec<&str> = numbers.iter().map(String::as_str).collect();
@@ -754,12 +815,17 @@ fn fixed_texts(window: HWND, pages: &[HWND], page: HWND) {
     }
     // Names for screen readers where the label before a control doesn't give a good one.
     for &page in pages {
+        if unsafe { GetDlgItem(Some(page), IDC_FOLDER_BY) }.is_ok() {
+            set_text(page, IDC_FOLDER_BY, "×");
+        }
         for (id, name) in [
             (IDC_LIST, tr!("Your dock's items")),
             (IDC_TARGET_BROWSE, tr!("Browse for the target")),
             (IDC_START_BROWSE, tr!("Browse for the start-in folder")),
             (IDC_REMOVED_LIST, tr!("Recently removed items")),
             (IDC_VERSIONS_LIST, tr!("Saved versions of your dock")),
+            (IDC_FOLDER_COLUMNS, tr!("Columns")),
+            (IDC_FOLDER_ROWS, tr!("Rows")),
         ] {
             if let Ok(control) = unsafe { GetDlgItem(Some(page), id) } {
                 chrome::name_for_screen_readers(control, name);
@@ -842,18 +908,14 @@ pub fn run(home: Home, open: Open) -> i32 {
                     return 1;
                 };
                 text::translate_dialog(window);
-                // Each section's page fills the page area of the window (dialog units to pixels).
-                let (left, top, right, bottom) = PAGE_AREA;
-                let mut area = RECT { left, top, right, bottom };
-                let _ = MapDialogRect(window, &mut area);
                 for (_, id, _) in SECTIONS {
                     let Ok(page) = CreateDialogParamW(Some(instance.into()), template(id), Some(window), Some(page_proc), LPARAM(0)) else {
                         return 1;
                     };
                     text::translate_dialog(page);
-                    let _ = SetWindowPos(page, None, area.left, area.top, area.right - area.left, area.bottom - area.top, SWP_NOZORDER);
                     pages.push(page);
                 }
+                place_pages(window, &pages);
                 for slider in &SLIDERS {
                     let Some(control) = pages.iter().find_map(|&page| GetDlgItem(Some(page), slider.id).ok()) else { continue };
                     let steps = ((slider.max - slider.min) / slider.step).round() as isize;
@@ -930,6 +992,7 @@ pub fn run(home: Home, open: Open) -> i32 {
             dock: DockSettings::default(),
             pages,
             section: 0,
+            raised: [0; NOTES.len()],
             sliders_pending: false,
             previewed: None,
             screen_choices: Vec::new(),
@@ -956,6 +1019,7 @@ pub fn run(home: Home, open: Open) -> i32 {
         with_settings(|s| {
             s.reload_model();
             s.select(item.unwrap_or(Spot::dock(0)));
+            s.place_status();
             // The settings window opens at Look, or at Items when asked for an item.
             s.show_section(if item.is_some() { SECTION_ITEMS } else { 0 });
         });
@@ -984,6 +1048,29 @@ pub fn run(home: Home, open: Open) -> i32 {
         SETTINGS.with(|cell| cell.borrow_mut().take());
     }
     0
+}
+
+/// The page area in pixels, `pixels` turning dialog units into them as Windows does: each number
+/// to the nearest pixel, a control's corner and its size one by one. So a control that ends where
+/// its page does can end a pixel further: the page has that pixel too, or it would cut off the
+/// control's edge.
+fn page_area(pixels: impl Fn(RECT) -> RECT) -> RECT {
+    let (left, top, right, bottom) = PAGE_AREA;
+    let corner = pixels(RECT { left, top, right, bottom });
+    let size = pixels(RECT { left: 0, top: 0, right: right - left, bottom: bottom - top });
+    RECT { left: corner.left, top: corner.top, right: corner.left + size.right + 1, bottom: corner.top + size.bottom + 1 }
+}
+
+/// Puts every section's page in the settings window's page area (again when the window moves to a
+/// screen with different scaling).
+fn place_pages(window: HWND, pages: &[HWND]) {
+    let area = page_area(|mut rect| unsafe {
+        let _ = MapDialogRect(window, &mut rect);
+        rect
+    });
+    for &page in pages {
+        let _ = unsafe { SetWindowPos(page, None, area.left, area.top, area.right - area.left, area.bottom - area.top, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
 }
 
 /// The settings window's finish: its text's, the title's and headings' fonts and the section
@@ -1048,7 +1135,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             0
         }
         WM_APP_RESTYLE => {
-            with_settings(|s| style(s.window, &s.pages));
+            with_settings(|s| {
+                style(s.window, &s.pages);
+                if s.mode == Mode::Settings {
+                    place_pages(s.window, &s.pages);
+                }
+                s.place_status();
+                s.close_gaps();
+            });
             1
         }
         // High Contrast turned on or off: the section list redraws in the new colours.
@@ -1324,6 +1418,68 @@ fn answer(ask: Ask) {
 impl Settings {
     fn status(&self, text: &str) {
         set_text(self.window, IDC_STATUS, &system::plain(text));
+        self.place_status();
+    }
+
+    /// Keeps the settings window's status line, one line of it or two, level with its buttons.
+    fn place_status(&self) {
+        if self.mode != Mode::Settings {
+            return;
+        }
+        unsafe {
+            if let Ok(status) = GetDlgItem(Some(self.window), IDC_STATUS) {
+                let (left, top, right, bottom) = STATUS_AREA;
+                let mut area = RECT { left, top, right, bottom };
+                let _ = MapDialogRect(self.window, &mut area);
+                let room = area.bottom - area.top;
+                let height = chrome::text_height(status, area.right - area.left).0.min(room);
+                let _ = SetWindowPos(status, None, area.left, area.top + (room - height) / 2, area.right - area.left, height, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    /// Closes up, or opens again, the room under the showing page's `NOTES`.
+    fn close_gaps(&mut self) {
+        for (k, &(section, id, room)) in NOTES.iter().enumerate() {
+            if section != self.section || self.mode != Mode::Settings {
+                continue;
+            }
+            let page = self.pages[section];
+            unsafe {
+                let Ok(note) = GetDlgItem(Some(page), id) else { continue };
+                let place = |control: HWND| {
+                    let mut rect = RECT::default();
+                    let _ = GetWindowRect(control, &mut rect);
+                    let mut corners = [POINT { x: rect.left, y: rect.top }, POINT { x: rect.right, y: rect.bottom }];
+                    MapWindowPoints(None, Some(page), &mut corners);
+                    corners
+                };
+                let pixels = |units: i32| {
+                    let mut rect = RECT { bottom: units, ..Default::default() };
+                    let _ = MapDialogRect(page, &mut rect);
+                    rect.bottom
+                };
+                let [corner, end] = place(note);
+                let (height, lines) = chrome::text_height(note, end.x - corner.x);
+                let _ = SetWindowPos(note, None, 0, 0, end.x - corner.x, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                let _ = ShowWindow(note, if lines == 0 { SW_HIDE } else { SW_SHOW });
+                let raise = (room - lines).max(0) * LINE_UNITS;
+                let down = pixels(self.raised[k]) - pixels(raise);
+                self.raised[k] = raise;
+                if down == 0 {
+                    continue;
+                }
+                let mut next = GetWindow(page, GW_CHILD).ok();
+                while let Some(control) = next {
+                    next = GetWindow(control, GW_HWNDNEXT).ok();
+                    let [at, _] = place(control);
+                    if at.y > corner.y {
+                        let _ = SetWindowPos(control, None, at.x, at.y + down, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
+                let _ = InvalidateRect(Some(page), None, true);
+            }
+        }
     }
 
     /// The item at a place on the dock or in a group.
@@ -1400,6 +1556,7 @@ impl Settings {
         fixed_texts(self.window, &self.pages, self.page);
         if self.mode == Mode::Settings {
             set_text(self.window, IDC_TITLE, text::t(SECTIONS[self.section].0));
+            self.place_status();
         }
     }
 
@@ -1434,10 +1591,11 @@ impl Settings {
             SECTION_SCREEN if self.mode == Mode::Settings => self.fill_screen(),
             _ => {}
         }
+        self.close_gaps();
     }
 
     /// Screen: which screen the dock is on (the main one, or a chosen one), what to know about
-    /// reaching its top edge, and the keyboard shortcut.
+    /// reaching its edge, and the keyboard shortcut.
     fn fill_screen(&mut self) {
         let Some(&page) = self.pages.get(SECTION_SCREEN) else { return };
         let screens = system::screens();
@@ -1485,6 +1643,15 @@ impl Settings {
             if let Ok(combo) = GetDlgItem(Some(page), IDC_OVERFLOW) {
                 let index = Overflow::NAMES.iter().position(|&(_, o)| o == self.dock.overflow).unwrap_or(0);
                 SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
+                // (With a number of icons chosen, the rest always scroll: nothing to choose here.)
+                let _ = EnableWindow(combo, self.dock.icons_at_a_time == 0);
+            }
+            if let Ok(combo) = GetDlgItem(Some(page), IDC_ICONS_AT_A_TIME) {
+                let index = match self.dock.icons_at_a_time {
+                    0 => 0,
+                    n => (n + 1).saturating_sub(config::ICONS_AT_A_TIME.0) as usize,
+                };
+                SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
             }
             for (id, value) in [(IDC_FOLDER_COLUMNS, self.dock.folder_columns), (IDC_FOLDER_ROWS, self.dock.folder_rows)] {
                 if let Ok(combo) = GetDlgItem(Some(page), id) {
@@ -1496,22 +1663,29 @@ impl Settings {
                 let _ = ShowWindow(button, if taskbar_there { SW_SHOW } else { SW_HIDE });
             }
         }
-        set_text(page, IDC_SHORTCUT_NOTE, "");
+        self.shortcut_note(None);
+    }
+
+    /// Under the shortcut box: what's wrong with the shortcut just pressed, or how one works.
+    fn shortcut_note(&self, wrong: Option<&str>) {
+        if let Some(&page) = self.pages.get(SECTION_SCREEN) {
+            set_text(page, IDC_SHORTCUT_NOTE, wrong.unwrap_or(tr!("Press it again, or Esc, to send the dock back. It needs Ctrl or Alt.")));
+        }
     }
 
     /// The shortcut box changed. Once it holds a whole shortcut that no other program uses,
     /// it's saved (and the dock takes it straight away).
     fn shortcut_changed(&mut self) {
-        let (Some(&page), Some(control)) = (self.pages.get(SECTION_SCREEN), self.control(IDC_SHORTCUT)) else { return };
+        let Some(control) = self.control(IDC_SHORTCUT) else { return };
         let value = unsafe { SendMessageW(control, HKM_GETHOTKEY, None, None).0 } as u32;
         let Some(key) = hotkey::from_control(value) else { return }; // still being pressed (Ctrl, Shift…)
         let text = hotkey::format(key);
         if let Err(e) = hotkey::parse(&text) {
-            set_text(page, IDC_SHORTCUT_NOTE, &tr!("{error}.", error = e));
+            self.shortcut_note(Some(&tr!("{error}.", error = e)));
             return;
         }
         if text == self.dock.hotkey {
-            set_text(page, IDC_SHORTCUT_NOTE, "");
+            self.shortcut_note(None);
             return;
         }
         // Taken by another program? Try it for a moment. (The dock holds the current one, so
@@ -1519,13 +1693,13 @@ impl Settings {
         const TRY: i32 = 0xBFFF;
         let free = unsafe { RegisterHotKey(None, TRY, HOT_KEY_MODIFIERS(key.modifiers | hotkey::MOD_NOREPEAT), key.key).is_ok() };
         if !free {
-            set_text(page, IDC_SHORTCUT_NOTE, &tr!("Another program already uses {shortcut}. Choose another.", shortcut = text));
+            self.shortcut_note(Some(&tr!("Another program already uses {shortcut}. Choose another.", shortcut = text)));
             return;
         }
         unsafe {
             let _ = UnregisterHotKey(None, TRY);
         }
-        set_text(page, IDC_SHORTCUT_NOTE, "");
+        self.shortcut_note(None);
         let saved = tr!("Shortcut {shortcut}: saved.", shortcut = text);
         let not_saved = |e: String| tr!("Shortcut {shortcut} wasn't saved. {error}", shortcut = text, error = e);
         self.change(&saved, not_saved, None, false, |doc| edit::set_dock(doc, "hotkey", text.as_str()));
@@ -1713,6 +1887,7 @@ impl Settings {
         self.set_check(IDC_DOUBLE_CLICK, self.dock.double_click);
         self.set_check(IDC_STARTUP, crate::startup::starts_with_windows());
         self.set_check(IDC_TRAY_ICON, self.dock.tray_icon);
+        self.set_check(IDC_DRAG_TO_RESIZE, self.dock.drag_to_resize);
         let pick = |id: i32, choice: usize| {
             if let Some(combo) = self.control(id) {
                 unsafe {
@@ -1720,14 +1895,16 @@ impl Settings {
                 }
             }
         };
-        pick(
-            IDC_LAUNCH_EFFECT,
-            match self.dock.launch_effect {
-                LaunchEffect::None => 0,
-                LaunchEffect::Bounce => 1,
-                LaunchEffect::Glow => 2,
-            },
-        );
+        pick(IDC_LAUNCH_EFFECT, listed(LAUNCH_EFFECTS, self.dock.launch_effect));
+        pick(IDC_HOVER_ZOOM, listed(HOVER_ZOOMS, self.dock.hover_zoom));
+        pick(IDC_HOVER_MOVE, listed(HOVER_MOVES, self.dock.hover_move));
+        // (With no hover glow, there's none to stay.)
+        self.set_check(IDC_AFTERGLOW, self.dock.afterglow);
+        if let Some(afterglow) = self.control(IDC_AFTERGLOW) {
+            unsafe {
+                let _ = EnableWindow(afterglow, self.dock.hover_glow != HoverGlow::None);
+            }
+        }
         pick(
             IDC_LOOK,
             match self.dock.style {
@@ -2167,14 +2344,28 @@ impl Settings {
                 }
             }
             (IDC_LAUNCH_EFFECT, CBN_SELCHANGE) => {
-                let choice = self.control(IDC_LAUNCH_EFFECT).map_or(0, |combo| unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 });
-                let word = match choice {
-                    0 => "none",
-                    2 => "glow",
-                    _ => "bounce",
-                };
+                let choice = self.control(IDC_LAUNCH_EFFECT).map_or(0, |combo| unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 } as usize);
+                let effect = LAUNCH_EFFECTS.get(choice).map_or(LaunchEffect::default(), |(effect, _)| *effect);
+                let word = config::word(LaunchEffect::NAMES, effect);
                 let not_saved = |e: String| tr!("Launch effect wasn't saved. {error}", error = e);
                 self.change(tr!("Launch effect: saved."), not_saved, None, false, |doc| edit::set_dock(doc, "launch_effect", word));
+            }
+            (IDC_HOVER_ZOOM, CBN_SELCHANGE) => {
+                let choice = self.control(IDC_HOVER_ZOOM).map_or(0, |combo| unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 } as usize);
+                let word = config::word(HoverZoom::NAMES, HOVER_ZOOMS.get(choice).map_or(HoverZoom::default(), |(zoom, _)| *zoom));
+                let not_saved = |e: String| tr!("Hover zoom wasn't saved. {error}", error = e);
+                self.change(tr!("Hover zoom: saved."), not_saved, None, true, |doc| edit::set_dock(doc, "hover_zoom", word));
+            }
+            (IDC_HOVER_MOVE, CBN_SELCHANGE) => {
+                let choice = self.control(IDC_HOVER_MOVE).map_or(0, |combo| unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 } as usize);
+                let word = config::word(HoverMove::NAMES, HOVER_MOVES.get(choice).map_or(HoverMove::default(), |(movement, _)| *movement));
+                let not_saved = |e: String| tr!("Movement wasn't saved. {error}", error = e);
+                self.change(tr!("Movement: saved."), not_saved, None, true, |doc| edit::set_dock(doc, "hover_move", word));
+            }
+            (IDC_AFTERGLOW, BN_CLICKED) => {
+                let on = self.checked(IDC_AFTERGLOW);
+                let not_saved = |e: String| tr!("Afterglow wasn't saved. {error}", error = e);
+                self.change(tr!("Afterglow: saved."), not_saved, None, true, |doc| edit::set_dock(doc, "afterglow", on));
             }
             (IDC_SCREEN_LIST, CBN_SELCHANGE) => {
                 let choice = self.control(IDC_SCREEN_LIST).map_or(0, |combo| unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 } as usize);
@@ -2250,6 +2441,18 @@ impl Settings {
                 let (word, _) = Overflow::NAMES[choice.min(Overflow::NAMES.len() - 1)];
                 let not_saved = |e: String| tr!("When the icons don't fit wasn't saved. {error}", error = e);
                 self.change(tr!("When the icons don't fit: saved."), not_saved, None, true, |doc| edit::set_dock(doc, "overflow", word));
+            }
+            (IDC_ICONS_AT_A_TIME, CBN_SELCHANGE) => {
+                let choice = self.control(IDC_ICONS_AT_A_TIME).map_or(0, |combo| unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 }.max(0)) as i64;
+                let value = if choice == 0 { 0 } else { (i64::from(config::ICONS_AT_A_TIME.0) + choice - 1).min(i64::from(config::ICONS_AT_A_TIME.1)) };
+                let not_saved = |e: String| tr!("Icons at a time wasn't saved. {error}", error = e);
+                self.change(tr!("Icons at a time: saved."), not_saved, None, true, |doc| edit::set_dock(doc, "icons_at_a_time", value));
+                self.fill_screen();
+            }
+            (IDC_DRAG_TO_RESIZE, BN_CLICKED) => {
+                let on = self.checked(IDC_DRAG_TO_RESIZE);
+                let not_saved = |e: String| tr!("Drag the dock's ends wasn't saved. {error}", error = e);
+                self.change(tr!("Drag the dock's ends: saved."), not_saved, None, false, |doc| edit::set_dock(doc, "drag_to_resize", on));
             }
             (IDC_FOLDER_COLUMNS, CBN_SELCHANGE) => {
                 let choice = self.control(IDC_FOLDER_COLUMNS).map_or(0, |combo| unsafe { SendMessageW(combo, CB_GETCURSEL, None, None).0 }.max(0));
@@ -3020,6 +3223,108 @@ mod tests {
             for (line, x, y, w, h) in controls {
                 assert!(*x >= 0 && *y >= 0 && x + w <= *width && y + h <= *height, "dialog {id} ({width} x {height}): outside it: {line}");
             }
+        }
+    }
+
+    /// No page cuts off a control's edge, at any scaling: Windows turns a control's corner and its
+    /// size into whole pixels one by one, so its far edge can be a pixel past the page's own.
+    #[test]
+    fn no_page_cuts_off_a_controls_edge() {
+        let all = dialogs();
+        let near = |units: i32, base: i32, part: i32| (units * base * 2 + part) / (part * 2); // to the nearest pixel
+        // The size of a unit's letter, across and down, from below 100% to beyond 300%.
+        for (across, down) in (6..=26).flat_map(|across| (12..=54).map(move |down| (across, down))) {
+            let pixels = |r: RECT| RECT { left: near(r.left, across, 4), top: near(r.top, down, 8), right: near(r.right, across, 4), bottom: near(r.bottom, down, 8) };
+            let area = page_area(pixels);
+            for (_, page, _) in SECTIONS {
+                let (.., controls) = all.iter().find(|(id, ..)| *id == page).unwrap();
+                for (line, x, y, w, h) in controls {
+                    let (right, bottom) = (near(*x, across, 4) + near(*w, across, 4), near(*y, down, 8) + near(*h, down, 8));
+                    assert!(right <= area.right - area.left, "page {page}, letters {across} wide: cut off on the right: {line}");
+                    assert!(bottom <= area.bottom - area.top, "page {page}, letters {down} tall: cut off below: {line}");
+                }
+            }
+            // And the pages stay clear of the buttons under them.
+            assert!(area.bottom <= near(STATUS_AREA.1, down, 8), "letters {down} tall: the pages reach the status line");
+        }
+    }
+
+    /// The numbers the code places things by are the .rc's: the sections' places in the list, the
+    /// status line's room, and the notes whose spare room closes up (as many lines as they're tall).
+    #[test]
+    fn the_code_and_the_layout_agree() {
+        for (section, page) in [
+            (SECTION_BEHAVIOUR, IDD_BEHAVIOUR),
+            (SECTION_SCREEN, IDD_SCREEN),
+            (SECTION_ITEMS, IDD_ITEMS),
+            (SECTION_REMOVED, IDD_REMOVED),
+            (SECTION_VERSIONS, IDD_VERSIONS),
+            (SECTION_FILES, IDD_FILES),
+            (SECTION_ABOUT, IDD_ABOUT),
+        ] {
+            assert_eq!(SECTIONS[section].1, page, "section {section}");
+        }
+        let all = dialogs();
+        let place = |dialog: usize, control: i32| {
+            let (.., controls) = all.iter().find(|(id, ..)| *id == dialog).unwrap();
+            let found = controls.iter().find(|(line, ..)| line.split(',').any(|field| field.trim() == control.to_string())).unwrap_or_else(|| panic!("no {control} in {dialog}"));
+            (found.1, found.2, found.3, found.4)
+        };
+        let (left, top, right, bottom) = STATUS_AREA;
+        assert_eq!(place(IDD_SETTINGS, IDC_STATUS), (left, top, right - left, bottom - top));
+        let close = place(IDD_SETTINGS, IDC_REVERT);
+        assert_eq!(top + bottom, 2 * close.1 + close.3, "the status line's room is level with the buttons");
+        for (section, note, lines) in NOTES {
+            assert_eq!(place(SECTIONS[section].1, note).3, lines * LINE_UNITS, "note {note}");
+        }
+    }
+
+    /// The settings pages' shared grid: controls start at the same few places, rows are at least
+    /// 18 apart, and nothing covers anything else (a slider's track box aside).
+    #[test]
+    fn the_settings_pages_line_up() {
+        let all = dialogs();
+        for page in [IDD_LOOK, IDD_EFFECTS, IDD_BEHAVIOUR, IDD_SCREEN] {
+            let (.., controls) = all.iter().find(|(id, ..)| *id == page).unwrap();
+            for (line, x, _, w, _) in controls {
+                let kind = line.split_whitespace().next().unwrap_or_default();
+                let slider = line.contains("msctls_trackbar32");
+                match kind {
+                    "CONTROL" if slider => assert_eq!((*x, x + w), (95, 315), "page {page}: {line}"),
+                    "COMBOBOX" | "CONTROL" => assert!([100, 156].contains(x) && x + w <= 310, "page {page}: {line}"),
+                    "LTEXT" | "AUTOCHECKBOX" => assert!([0, 12, 100, 200, 320].contains(x), "page {page}: {line}"),
+                    _ => {}
+                }
+            }
+            for (k, (line, x, y, w, h)) in controls.iter().enumerate() {
+                for (other, ox, oy, ow, oh) in &controls[..k] {
+                    let apart = x + w <= *ox || ox + ow <= *x || y + h <= *oy || oy + oh <= *y;
+                    assert!(apart || line.contains("trackbar") || other.contains("trackbar"), "page {page}: {line} covers {other}");
+                }
+            }
+        }
+    }
+
+    /// A list's column headings are shown: a heading made without its title only shows one set
+    /// later when it's marked as holding text.
+    #[test]
+    fn column_titles_show() {
+        use windows::Win32::UI::Controls::{HDF_STRING, HDI_FORMAT, HDITEMW, HDM_GETITEMW, LVM_GETHEADER, LVS_REPORT};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_POPUP};
+        unsafe {
+            let controls = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
+            let _ = InitCommonControlsEx(&controls);
+            let style = windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(WS_POPUP.0 | LVS_REPORT);
+            let list = CreateWindowExW(WINDOW_EX_STYLE(0), w!("SysListView32"), None, style, 0, 0, 400, 200, None, None, None, None).expect("a list");
+            columns(list, &[0.5, 0.5]);
+            column_titles(list, &["Saved", "Kind"]);
+            let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut c_void);
+            for column in 0..2 {
+                let mut item = HDITEMW { mask: HDI_FORMAT, ..Default::default() };
+                SendMessageW(header, HDM_GETITEMW, Some(WPARAM(column)), Some(LPARAM(&mut item as *mut _ as isize)));
+                assert!(item.fmt.0 & HDF_STRING.0 != 0, "column {column} shows no title ({:#x})", item.fmt.0);
+            }
+            let _ = DestroyWindow(list);
         }
     }
 

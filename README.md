@@ -16,7 +16,7 @@ A lightweight dock for Windows 11. It stays hidden at the top of your screen (or
 - **Hard to break:** every change can be undone, recently removed items can be put back, and your dock is backed up automatically.
 - **Finds moved programs:** when an update moves a program, for example Photoshop 2026 being replaced by Photoshop 2027, the dock finds the new version on its own.
 - **Easy switch from RocketDock:** import your existing RocketDock setup, icons and all.
-- **Your look:** a light or dark panel, clear glass, frosted, or a floating capsule that follows Windows' light or dark mode, with an optional hover glow in your accent colour. Names can show for the icon you point at, for every icon, or not at all.
+- **Your look:** a light or dark panel, clear glass, frosted, or a floating capsule that follows Windows' light or dark mode, with an optional hover glow in your accent colour. If you like, icons magnify, jump, rock, swing or squish a little as you point at them, and do that or a slow spin or flip when you click. Names can show for the icon you point at, for every icon, or not at all.
 - **In your language:** English, Deutsch, Français, Español, Português (Brasil), Русский, 中文(简体) and 日本語. It follows Windows' display language, or choose one in Dock settings > Look > Language. The translations are new: if something reads oddly, corrections are welcome ([how](lang/README.md)).
 - **Lightweight:** uses about 9 MB of memory and collects no data. It goes online only to check for a new version when you ask (Dock settings > About), or once a day if you tick that box, and then it only asks GitHub which version is the newest; Update now downloads it from there. It sends nothing about you or your PC, and its log stays on your PC.
 
@@ -71,14 +71,15 @@ Desktop Dock installs for your user account only, in `%LOCALAPPDATA%\Programs\De
   <img src="docs/images/folder.png" alt="Documents showing what's inside" width="70%">
 - **Lock icons:** right-click > Lock icons prevents accidental dragging. Hold Ctrl to move an icon anyway.
 - **Keep it out:** right-click > Hide automatically (untick it) and the dock stays out instead of hiding. Dock settings > Behaviour chooses whether it stays behind your windows (rest the pointer at the edge to bring it over them, or push it against the edge where the taskbar is), always behind them, full-screen programs included (only the keyboard shortcut brings it over them) or on top of them.
-- **More icons than fit:** they shrink until the dock fits the screen. To keep their size instead, choose Dock settings > Screen > When the icons don't fit > *Keep their size, scroll with arrows*: the arrows at the dock's ends, or the mouse wheel, move along, and holding a dragged icon on an arrow scrolls so you can drop it anywhere.
+- **More icons than fit:** they shrink until the dock fits the screen. To keep their size instead, choose Dock settings > Screen > When they don't fit > *Keep their size, scroll with arrows*: the arrows at the dock's ends, or the mouse wheel, move along, and holding a dragged icon on an arrow scrolls so you can drop it anywhere.
+- **A shorter dock:** drag either end of the dock in or out to choose how many icons show at a time; let go and it settles on whole icons, and the rest scroll. Drag it all the way out to see as many as fit again. Dock settings > Screen has the same as a list (*Icons at a time*), and *Drag the dock's ends to change it* turns the dragging off.
 - **Move it to another edge:** Dock settings > Screen > Screen edge: Top, Bottom, Left or Right. On an edge the taskbar shares, the dock sits just inside the taskbar and comes out when you push the pointer on into the screen's edge: resting there is for the taskbar's buttons, so it leaves the dock where it is.
 - **Keyboard shortcut:** set one in Dock settings > Screen (for example Ctrl+Shift+D) to show the dock. Press it again, or Esc, to hide it.
 - **Tray icon:** click the dock's icon in the system tray to show the dock, and click it again to hide it. Right-click it for Lock icons, Hide automatically, Dock settings and Exit. Windows puts a new program's icon under the taskbar's ^ at first: drag it onto the taskbar to keep it in sight. Dock settings > Behaviour > *Icon in the system tray* turns it off.
 - **Change an icon:** right-click > Change icon… and pick your own image, one of the program's icons, or a Windows icon.
 - **Everything else:** right-click > Dock settings…
 
-Changes in Dock settings show on the dock straight away, and **Revert all changes** puts everything back the way it was when you opened the window. The settings are split into Look, Behaviour, Screen, Items, Recently removed, Versions, Files and About.
+Changes in Dock settings show on the dock straight away, and **Revert all changes** puts everything back the way it was when you opened the window. The settings are split into Look, Effects, Behaviour, Screen, Items, Recently removed, Versions, Files and About.
 
 ## Switching from RocketDock
 

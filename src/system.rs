@@ -519,6 +519,16 @@ pub fn private_mb() -> f64 {
     if ok { counters.PrivateUsage as f64 / (1024.0 * 1024.0) } else { 0.0 }
 }
 
+/// The processor time this process has used so far, on all its threads, in milliseconds (Windows
+/// counts it in steps of about 16).
+pub fn cpu_ms() -> Option<f64> {
+    use windows::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
+    let ms = |time: FILETIME| ((time.dwHighDateTime as u64) << 32 | time.dwLowDateTime as u64) as f64 / 10_000.0;
+    Some(ms(kernel) + ms(user))
+}
+
 /// For tests: this process's heaps (how many; MB handed out and MB committed). (The thread
 /// count a test wants comes from outside the process.)
 /// Allocated rising means something is kept; committed rising with allocated flat means the
@@ -1121,7 +1131,8 @@ pub fn desktop_over(window: HWND) -> Option<HWND> {
 static DESKTOP_NEWS_TO: AtomicIsize = AtomicIsize::new(0);
 static DESKTOP_NEWS_MESSAGE: AtomicU32 = AtomicU32::new(0);
 /// When it last sent one (Windows' tick count, in ms): a note at most every quarter second, as
-/// windows that keep changing places would otherwise send one for every change.
+/// windows that keep changing places would otherwise send one for every change (see
+/// `worth_telling`).
 static DESKTOP_NEWS_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Hears windows change order while the desktop is the window in use (Show desktop lifting it
@@ -1154,6 +1165,13 @@ impl Drop for DesktopNews {
     }
 }
 
+/// Whether the dock is told of windows changing order `since_last` ms after it last was. Several
+/// changes come with one Show desktop, and the first may be told before the desktop is up: the one
+/// that puts it over the dock always is.
+fn worth_telling(since_last: u64, desktop_over_dock: impl FnOnce() -> bool) -> bool {
+    since_last >= 250 || desktop_over_dock()
+}
+
 unsafe extern "system" fn desktop_news(_hook: HWINEVENTHOOK, _event: u32, window: HWND, _object: i32, _child: i32, _thread: u32, _time: u32) {
     use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
     // Only the top-level windows' order, and only while the desktop is in use.
@@ -1163,14 +1181,61 @@ unsafe extern "system" fn desktop_news(_hook: HWINEVENTHOOK, _event: u32, window
         }
     }
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-    if now.saturating_sub(DESKTOP_NEWS_SENT.load(Ordering::Relaxed)) < 250 {
+    let to = HWND(DESKTOP_NEWS_TO.load(Ordering::Relaxed) as *mut c_void);
+    if !worth_telling(now.saturating_sub(DESKTOP_NEWS_SENT.load(Ordering::Relaxed)), || desktop_over(to).is_some()) {
         return;
     }
     DESKTOP_NEWS_SENT.store(now, Ordering::Relaxed);
-    let to = HWND(DESKTOP_NEWS_TO.load(Ordering::Relaxed) as *mut c_void);
     if !to.is_invalid() {
         unsafe {
             let _ = PostMessageW(Some(to), DESKTOP_NEWS_MESSAGE.load(Ordering::Relaxed), WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Hears things go into the Recycle Bin and come out of it, whichever program does it, so its icon
+/// can follow at once. Explorer posts the news to the dock (shell change notifications): nothing
+/// waits on the dock, no folder is watched and no drive is kept awake or in use. Stops when
+/// dropped. An Explorer that restarts has forgotten it: start another.
+pub struct BinNews(u32);
+
+impl BinNews {
+    pub fn start(to: HWND, message: u32) -> Option<BinNews> {
+        use windows::Win32::UI::Shell::{
+            FOLDERID_RecycleBinFolder, ILFree, SHCNE_CREATE, SHCNE_DELETE, SHCNE_EXTENDED_EVENT, SHCNE_UPDATEDIR, SHCNRF_NewDelivery, SHCNRF_ShellLevel,
+            SHChangeNotifyEntry, SHChangeNotifyRegister, SHGetKnownFolderIDList,
+        };
+        // An "extended event" is what comes each time something is recycled or restored, or the bin
+        // is emptied (often nothing else does); the rest say a file in the bin came or went.
+        let events = SHCNE_EXTENDED_EVENT | SHCNE_CREATE | SHCNE_DELETE | SHCNE_UPDATEDIR;
+        let id = unsafe {
+            let bin = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None).inspect_err(|e| log_warn!("can't find the Recycle Bin: {}", e.message())).ok()?;
+            let entry = SHChangeNotifyEntry { pidl: bin, fRecursive: true.into() };
+            let id = SHChangeNotifyRegister(to, SHCNRF_ShellLevel | SHCNRF_NewDelivery, events.0 as i32, message, 1, &entry);
+            ILFree(Some(bin));
+            id
+        };
+        if id == 0 {
+            log_warn!("can't hear the Recycle Bin change; the dock looks as it comes out instead");
+            return None;
+        }
+        Some(BinNews(id))
+    }
+
+    /// Takes the news a message brings (Windows keeps it until it's taken). True: it was real.
+    pub fn heard(wparam: WPARAM, lparam: LPARAM) -> bool {
+        use windows::Win32::UI::Shell::{SHChangeNotification_Lock, SHChangeNotification_Unlock};
+        unsafe {
+            let held = SHChangeNotification_Lock(HANDLE(wparam.0 as *mut c_void), lparam.0 as u32, None, None);
+            !held.is_invalid() && SHChangeNotification_Unlock(held).as_bool()
+        }
+    }
+}
+
+impl Drop for BinNews {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::Shell::SHChangeNotifyDeregister(self.0);
         }
     }
 }
@@ -1263,6 +1328,13 @@ fn cloaked(window: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_desktop_coming_over_the_dock_is_always_told() {
+        assert!(worth_telling(250, || false) && worth_telling(3, || true));
+        assert!(!worth_telling(249, || false)); // windows trading places, the dock where it was
+        assert!(worth_telling(60_000, || unreachable!())); // (nothing to look at then)
+    }
 
     #[test]
     fn the_administrator_notice_is_only_for_rights_the_desktop_doesnt_have() {

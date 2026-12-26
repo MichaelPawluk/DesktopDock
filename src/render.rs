@@ -290,6 +290,13 @@ impl Renderer {
         }
     }
 
+    /// The last frame's pixels, for tests.
+    #[cfg(test)]
+    pub fn shown_pixels(&self) -> &[u8] {
+        unsafe { _ = GdiFlush() };
+        self.surface.as_ref().map_or(&[], Surface::pixels)
+    }
+
     /// Puts the last frame on screen at (x, y) in physical screen pixels.
     pub fn present(&self, hwnd: HWND, x: i32, y: i32) -> Result<()> {
         present_surface(self.surface.as_ref().ok_or_else(Error::empty)?, hwnd, x, y)
